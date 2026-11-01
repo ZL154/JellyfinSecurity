@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -10,6 +9,7 @@ using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Models;
 using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Formatters;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Services;
@@ -31,6 +31,12 @@ namespace Jellyfin.Plugin.TwoFactorAuth.Services;
 /// Fails OPEN: any error in the pre-check lets the request flow to the normal
 /// pipeline, so a bug here can never block legitimate logins. IsLockedOutAsync
 /// honours the admin exemption, so an exempt administrator is never blocked.
+///
+/// The name and password every check here judges are read from the body the
+/// way Jellyfin binds it (<see cref="ReadCredentials"/>). A body read any other
+/// way let a sign-in reach Jellyfin with a password these gates never saw, or
+/// with a name the lockout never counted; one too long to read is refused for
+/// the same reason.
 /// </summary>
 public class LockoutMessageMiddleware
 {
@@ -98,6 +104,17 @@ public class LockoutMessageMiddleware
         }
         else
         {
+            // A body longer than any sign-in sends can't be judged here, and
+            // passed on unread it went past every gate below and the lockout.
+            if (await IsBodyTooLargeAsync(context.Request).ConfigureAwait(false))
+            {
+                _logger.LogWarning("[2FA] Sign-in refused: request body longer than {Max} bytes.", MaxCredentialsBodyBytes);
+                context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync("{\"message\":\"The sign-in request is too large.\"}").ConfigureAwait(false);
+                return;
+            }
+
             (username, password) = await PeekCredentialsAsync(context.Request).ConfigureAwait(false);
             user = ResolveUserSafe(username);
         }
@@ -426,45 +443,53 @@ public class LockoutMessageMiddleware
         }
     }
 
-    /// <summary>Read the JSON body's Username + Pw without consuming it for the
-    /// downstream pipeline (EnableBuffering + rewind). Returns (null, null) on
-    /// any error or an unexpectedly large body — callers treat that as a
-    /// pass-through. [#312] CodeAfterPasswordMiddleware reads the body with
-    /// this too, so it splits the same password these gates judged.</summary>
+    /// <summary>Longest AuthenticateByName body read here. A sign-in sends a
+    /// few dozen bytes; anything longer is refused (<see cref="IsBodyTooLargeAsync"/>).</summary>
+    internal const int MaxCredentialsBodyBytes = 8192;
+
+    /// <summary>Read the JSON body's Username + Pw the way Jellyfin binds them,
+    /// without consuming the body for the downstream pipeline (EnableBuffering
+    /// + rewind): UTF-8, or UTF-16 when the request says so, the two encodings
+    /// MVC reads, with a leading byte order mark skipped, then
+    /// <see cref="ReadCredentials"/>. Returns (null, null) on any error, on a
+    /// body Jellyfin doesn't bind either, and on one longer than
+    /// <see cref="MaxCredentialsBodyBytes"/>, which the caller refuses
+    /// beforehand. [#312] CodeAfterPasswordMiddleware reads the body with this
+    /// too, so it splits the same password these gates judged.</summary>
     internal static async Task<(string? Username, string? Password)> PeekCredentialsAsync(HttpRequest request)
     {
         try
         {
-            // The auth payload is tiny; refuse to buffer anything unexpectedly large.
-            if (request.ContentLength is > 8192)
+            var encoding = request.ContentType is { } contentType ? MediaType.GetEncoding(contentType) : null;
+            var utf16 = encoding is not null && IsEncoding(encoding, Encoding.Unicode);
+            if (encoding is not null && !utf16 && !IsEncoding(encoding, Encoding.UTF8))
+            {
+                // MVC answers 415 for any other charset: no one signs in.
+                return (null, null);
+            }
+
+            var body = await ReadBodyAsync(request).ConfigureAwait(false);
+            if (body is null)
             {
                 return (null, null);
             }
 
-            request.EnableBuffering();
-            string body;
-            using (var reader = new StreamReader(
-                request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true))
+            if (utf16)
             {
-                body = await reader.ReadToEndAsync().ConfigureAwait(false);
+                // MVC transcodes UTF-16 to UTF-8 before deserializing.
+                body = Encoding.UTF8.GetBytes(Encoding.Unicode.GetString(body));
             }
 
-            request.Body.Position = 0;
-
-            if (string.IsNullOrWhiteSpace(body))
+            ReadOnlyMemory<byte> json = body;
+            if (json.Span.StartsWith(Encoding.UTF8.Preamble))
             {
-                return (null, null);
+                json = json[Encoding.UTF8.Preamble.Length..];
             }
 
-            using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return (null, null);
-            }
-
-            return (
-                GetString(doc.RootElement, "Username", "username", "Name", "name"),
-                GetString(doc.RootElement, "Pw", "PW", "Password", "pw", "password"));
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                ? ReadCredentials(doc.RootElement)
+                : (null, null);
         }
         catch
         {
@@ -472,16 +497,81 @@ public class LockoutMessageMiddleware
         }
     }
 
-    private static string? GetString(JsonElement root, params string[] names)
+    /// <summary>The Username and Pw Jellyfin binds from the body; its DTO has
+    /// only those two (Jellyfin.Api AuthenticateUserByName). As in Jellyfin's
+    /// MVC JSON options, names are compared without regard to case and the
+    /// last copy of each wins; as Jellyfin's JsonStringConverter does, a number
+    /// or true/false is read as its raw text. Null, an object or an array read
+    /// as absent: Jellyfin binds null as no value and answers 400 for the
+    /// other two. Aliases such as "Password" or "Name" are not read, since
+    /// Jellyfin ignores them.</summary>
+    internal static (string? Username, string? Password) ReadCredentials(JsonElement root)
     {
-        foreach (var name in names)
+        string? username = null;
+        string? password = null;
+        foreach (var property in root.EnumerateObject())
         {
-            if (root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String)
+            if (string.Equals(property.Name, "Username", StringComparison.OrdinalIgnoreCase))
             {
-                return el.GetString();
+                username = ScalarText(property.Value);
+            }
+            else if (string.Equals(property.Name, "Pw", StringComparison.OrdinalIgnoreCase))
+            {
+                password = ScalarText(property.Value);
             }
         }
 
-        return null;
+        return (username, password);
     }
+
+    /// <summary>True when the body is longer than any sign-in sends, with or
+    /// without a Content-Length. Such a body went on unread, and with it past
+    /// these gates and the account's lockout, so the caller refuses it. Leaves
+    /// the body rewound.</summary>
+    internal static async Task<bool> IsBodyTooLargeAsync(HttpRequest request)
+    {
+        try
+        {
+            return request.ContentLength is > MaxCredentialsBodyBytes
+                || await ReadBodyAsync(request).ConfigureAwait(false) is null;
+        }
+        catch
+        {
+            // The client went away mid-body: Jellyfin can't read it either.
+            return false;
+        }
+    }
+
+    /// <summary>The body, rewound for the downstream pipeline, or null when it
+    /// is longer than <see cref="MaxCredentialsBodyBytes"/>.</summary>
+    private static async Task<byte[]?> ReadBodyAsync(HttpRequest request)
+    {
+        if (request.ContentLength is > MaxCredentialsBodyBytes)
+        {
+            return null;
+        }
+
+        request.EnableBuffering();
+        var buffer = new byte[MaxCredentialsBodyBytes + 1];
+        var total = 0;
+        int read;
+        while (total < buffer.Length
+            && (read = await request.Body.ReadAsync(buffer.AsMemory(total)).ConfigureAwait(false)) > 0)
+        {
+            total += read;
+        }
+
+        request.Body.Position = 0;
+        return total > MaxCredentialsBodyBytes ? null : buffer[..total];
+    }
+
+    private static bool IsEncoding(Encoding encoding, Encoding expected)
+        => string.Equals(encoding.WebName, expected.WebName, StringComparison.OrdinalIgnoreCase);
+
+    private static string? ScalarText(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.String => value.GetString(),
+        JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => value.GetRawText(),
+        _ => null,
+    };
 }

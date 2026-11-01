@@ -130,10 +130,10 @@ public class TwoFactorEnforcementMiddleware
         // Negligible. Scoped to auth paths only.
         context.Request.Headers["Accept-Encoding"] = "identity";
 
-        // Buffer the REQUEST body so we can re-read the submitted password later
-        // (only matters for AuthenticateByName-style endpoints; harmless elsewhere).
-        // EnableBuffering lets ASP.NET re-read the body downstream after we peek.
-        // Handles both Content-Length and chunked-encoded bodies up to 64KB.
+        // The password this sign-in carries, for the HIBP check and the
+        // app-password fast-path below. [#316] Read the way Jellyfin binds it,
+        // by the reader the sign-in gates use: a client may spell the field
+        // "PW", as go-jellyfin does. The body is left rewound for Jellyfin.
         // SECURITY [v2.5.5] (N-A5, defense-in-depth note): submittedPassword
         // lives on the managed heap (string, immutable) across async awaits
         // until the request completes. .NET strings can't be zeroed in
@@ -143,49 +143,7 @@ public class TwoFactorEnforcementMiddleware
         // exposure further. Acceptable trade-off given the value is needed
         // for HIBP and the app-password fast-path. Marking as known
         // limitation; not a new finding for v2.5.6.
-        string? submittedPassword = null;
-        var isJsonPost = context.Request.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) ?? false;
-        var knownLength = context.Request.ContentLength;
-        var sizeFeasible = knownLength is null || (knownLength > 0 && knownLength < 65536);
-        if (isJsonPost && sizeFeasible)
-        {
-            context.Request.EnableBuffering(bufferThreshold: 65536);
-            try
-            {
-                var buf = new byte[65536];
-                var totalRead = 0;
-                int read;
-                while (totalRead < buf.Length
-                    && (read = await context.Request.Body.ReadAsync(buf.AsMemory(totalRead, buf.Length - totalRead)).ConfigureAwait(false)) > 0)
-                {
-                    totalRead += read;
-                }
-                context.Request.Body.Position = 0;
-
-                if (totalRead > 0 && totalRead < buf.Length)
-                {
-                    using var doc = JsonDocument.Parse(buf.AsMemory(0, totalRead));
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                    {
-                        if (doc.RootElement.TryGetProperty("Pw", out var pw) && pw.ValueKind == JsonValueKind.String)
-                            submittedPassword = pw.GetString();
-                        else if (doc.RootElement.TryGetProperty("PW", out var pwUc) && pwUc.ValueKind == JsonValueKind.String)
-                            submittedPassword = pwUc.GetString();
-                        else if (doc.RootElement.TryGetProperty("pw", out var pwLc) && pwLc.ValueKind == JsonValueKind.String)
-                            submittedPassword = pwLc.GetString();
-                        else if (doc.RootElement.TryGetProperty("Password", out var p) && p.ValueKind == JsonValueKind.String)
-                            submittedPassword = p.GetString();
-                        else if (doc.RootElement.TryGetProperty("password", out var pLc) && pLc.ValueKind == JsonValueKind.String)
-                            submittedPassword = pLc.GetString();
-                    }
-                }
-            }
-            catch
-            {
-                // Bad/non-JSON/oversized body — ignore, proceed without password extraction.
-                try { context.Request.Body.Position = 0; } catch { /* best effort */ }
-            }
-        }
+        var submittedPassword = (await LockoutMessageMiddleware.PeekCredentialsAsync(context.Request).ConfigureAwait(false)).Password;
 
         // Buffer response so we can inspect it
         var originalBody = context.Response.Body;
