@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Session;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Services;
@@ -32,6 +33,7 @@ public class PasswordResetService
     private const int TokenBytes = 32; // 256-bit
 
     private readonly IUserManager _userManager;
+    private readonly ISessionManager _sessionManager;
     private readonly EmailOtpService _email;
     private readonly ILogger<PasswordResetService> _logger;
 
@@ -40,9 +42,10 @@ public class PasswordResetService
     private readonly RateLimiter _ipLimiter = new();
     private readonly RateLimiter _idLimiter = new();
 
-    public PasswordResetService(IUserManager userManager, EmailOtpService email, ILogger<PasswordResetService> logger)
+    public PasswordResetService(IUserManager userManager, ISessionManager sessionManager, EmailOtpService email, ILogger<PasswordResetService> logger)
     {
         _userManager = userManager;
+        _sessionManager = sessionManager;
         _email = email;
         _logger = logger;
     }
@@ -102,9 +105,7 @@ public class PasswordResetService
                 return;
             }
 
-            var raw = GenerateToken();
-            _tokens[Hash(raw)] = new Entry { UserId = user.Id, ExpiresAt = DateTime.UtcNow.AddMinutes(TokenTtlMinutes) };
-            PruneExpired();
+            var raw = IssueToken(user.Id);
 
             // [#318] The email and the page it links to are in the account
             // owner's language, whoever asked for the reset.
@@ -145,15 +146,12 @@ public class PasswordResetService
             return false;
         }
 
-        var hash = Hash(rawToken);
-        if (!_tokens.TryGetValue(hash, out var e) || e.ExpiresAt <= DateTime.UtcNow)
+        // Single-use: taking the token out is the check, so of two submits of
+        // the same link only the one that removed it goes on.
+        if (!_tokens.TryRemove(Hash(rawToken), out var e) || e.ExpiresAt <= DateTime.UtcNow)
         {
-            _tokens.TryRemove(hash, out _);
             return false;
         }
-
-        // Single-use: consume up-front so a double-submit can't reuse it.
-        _tokens.TryRemove(hash, out _);
 
         var user = _userManager.GetUserById(e.UserId);
         if (user is null)
@@ -162,8 +160,32 @@ public class PasswordResetService
         }
 
         await _userManager.ChangePassword(user.Id, newPassword).ConfigureAwait(false);
-        _logger.LogInformation("[2FA] Password reset completed for {User}", user.Username);
+
+        // SECURITY: a reset is how someone who suspects their password is known
+        // takes the account back, so every session the old password opened ends
+        // here, as it does when Jellyfin's own password change completes. The
+        // reset page signs nobody in, so there is no current token to keep.
+        try
+        {
+            await _sessionManager.RevokeUserTokens(user.Id, null!).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[2FA] Password reset for {User} completed, but its existing sessions could not be signed out", user.Username);
+        }
+
+        _logger.LogInformation("[2FA] Password reset completed for {User}; existing sessions signed out", user.Username);
         return true;
+    }
+
+    /// <summary>Mints a reset token for <paramref name="userId"/> and returns
+    /// the raw value that goes in the link. Only its hash is kept.</summary>
+    internal string IssueToken(Guid userId)
+    {
+        var raw = GenerateToken();
+        _tokens[Hash(raw)] = new Entry { UserId = userId, ExpiresAt = DateTime.UtcNow.AddMinutes(TokenTtlMinutes) };
+        PruneExpired();
+        return raw;
     }
 
     /// <summary>Resolve by username first, then by the plugin's per-user email
