@@ -4352,8 +4352,31 @@ public class TwoFactorAuthController : ControllerBase
     public async Task<IActionResult> UserStepUpCodeVerify([FromBody, Required] StepUpCodeRequest req)
     {
         var userId = GetCurrentUserId();
-        var data = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
         var code = req.Code ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            // No code is not a guess: it neither spends the limit nor counts.
+            return Unauthorized(new { message = "Invalid code." });
+        }
+
+        // SECURITY: the token minted here satisfies EnforceSelfServiceStepUpAsync
+        // before that gate's own code limit is reached, so this exchange has to
+        // carry the same limit, and on the same bucket: a session that has not
+        // proved anything must not get more guesses at the 6-digit code by
+        // splitting them between the two endpoints.
+        var stepUpKey = "stepup_self:" + userId.ToString("N");
+        var rl = _rateLimiter.CheckAndRecord(stepUpKey, 15, TimeSpan.FromMinutes(15));
+        if (!rl.allowed)
+        {
+            Response.Headers.Append("Retry-After", rl.retryAfterSeconds.ToString(CultureInfo.InvariantCulture));
+            return StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                message = $"Too many verification attempts. Try again in {rl.retryAfterSeconds} seconds.",
+                stepUpRequired = true,
+            });
+        }
+
+        var data = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
 
         // [v2.5.6] (round-5d): accept TOTP, recovery, OR an email step-up
         // code. EmailOtpService.ValidateStepUpCode consumes single-use on
@@ -4382,9 +4405,12 @@ public class TwoFactorAuthController : ControllerBase
         }
         else if (!_emailOtpService.ValidateStepUpCode(userId, code))
         {
+            // A wrong code counts towards lockout, as it does at the gate.
+            await _store.RecordFailedAttemptAsync(userId).ConfigureAwait(false);
             return Unauthorized(new { message = "Invalid code." });
         }
 
+        _rateLimiter.Reset(stepUpKey);
         var token = _challengeStore.MintUserStepUpToken(userId);
         return Ok(new { stepUpToken = token });
     }

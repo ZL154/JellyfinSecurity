@@ -183,6 +183,87 @@ public sealed class SelfServiceStepUpTests
         Assert.True(await fixture.Store.IsLockedOutAsync(fixture.UserId));
     }
 
+    // ---- StepUp/UserCodeVerify: the code-for-token exchange ----
+
+    [Fact]
+    public async Task The_token_exchange_counts_a_wrong_code_as_a_failure()
+    {
+        using var fixture = new Fixture();
+        await fixture.EnrollAsync(2);
+
+        Assert.IsType<UnauthorizedObjectResult>(await fixture.VerifyCodeAsync("invalid"));
+
+        Assert.Equal(3, (await fixture.Store.GetUserDataAsync(fixture.UserId)).FailedAttemptCount);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task The_token_exchange_without_a_code_neither_counts_nor_spends_the_limit(string? code)
+    {
+        using var fixture = new Fixture();
+        await fixture.EnrollAsync();
+
+        for (var i = 0; i < 20; i++)
+            Assert.IsType<UnauthorizedObjectResult>(await fixture.VerifyCodeAsync(code));
+
+        Assert.Equal(0, (await fixture.Store.GetUserDataAsync(fixture.UserId)).FailedAttemptCount);
+        Assert.IsType<OkObjectResult>(await fixture.VerifyCodeAsync(await fixture.CurrentTotpAsync()));
+    }
+
+    [Fact]
+    public async Task The_sixteenth_code_at_the_token_exchange_is_refused_even_when_it_is_right()
+    {
+        using var fixture = new Fixture();
+        await fixture.EnrollAsync();
+        var correct = await fixture.CurrentTotpAsync();
+
+        for (var i = 0; i < 15; i++)
+            Assert.IsType<UnauthorizedObjectResult>(await fixture.VerifyCodeAsync("invalid"));
+
+        var result = Assert.IsType<ObjectResult>(await fixture.VerifyCodeAsync(correct));
+        Assert.Equal(StatusCodes.Status429TooManyRequests, result.StatusCode);
+        var body = JsonSerializer.SerializeToElement(result.Value);
+        Assert.True(body.GetProperty("stepUpRequired").GetBoolean());
+        Assert.Equal(15, (await fixture.Store.GetUserDataAsync(fixture.UserId)).FailedAttemptCount);
+    }
+
+    [Fact]
+    public async Task Guesses_split_between_the_token_exchange_and_the_gate_share_one_limit()
+    {
+        using var fixture = new Fixture();
+        await fixture.EnrollAsync();
+
+        for (var i = 0; i < 10; i++)
+            Assert.IsType<UnauthorizedObjectResult>(await fixture.VerifyCodeAsync("invalid"));
+        for (var i = 0; i < 5; i++)
+            AssertProofRequired(await fixture.ChangeAsync("invalid"));
+
+        var atGate = Assert.IsType<ObjectResult>(await fixture.ChangeAsync("invalid"));
+        Assert.Equal(StatusCodes.Status429TooManyRequests, atGate.StatusCode);
+        var atExchange = Assert.IsType<ObjectResult>(await fixture.VerifyCodeAsync("invalid"));
+        Assert.Equal(StatusCodes.Status429TooManyRequests, atExchange.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_correct_code_at_the_token_exchange_mints_a_token_the_gate_accepts()
+    {
+        using var fixture = new Fixture();
+        await fixture.EnrollAsync();
+        for (var i = 0; i < 3; i++)
+            Assert.IsType<UnauthorizedObjectResult>(await fixture.VerifyCodeAsync("invalid"));
+
+        var ok = Assert.IsType<OkObjectResult>(await fixture.VerifyCodeAsync(await fixture.CurrentTotpAsync()));
+        var token = JsonSerializer.SerializeToElement(ok.Value).GetProperty("stepUpToken").GetString();
+
+        Assert.IsType<OkObjectResult>(await fixture.ChangeAsync(token: token));
+        Assert.True((await fixture.Store.GetUserDataAsync(fixture.UserId)).RequireStepUpForChanges);
+        // Success clears the shared limit, as it does at the gate.
+        for (var i = 0; i < 15; i++)
+            Assert.IsType<UnauthorizedObjectResult>(await fixture.VerifyCodeAsync("invalid"));
+    }
+
     private static void AssertProofRequired(IActionResult response)
     {
         var result = Assert.IsType<ObjectResult>(response);
@@ -252,6 +333,19 @@ public sealed class SelfServiceStepUpTests
                 Code = code,
                 StepUpToken = token,
             });
+
+        public Task<IActionResult> VerifyCodeAsync(string? code)
+            => _controller.UserStepUpCodeVerify(new StepUpCodeRequest { Code = code });
+
+        /// <summary>Gives the enrolled user a real authenticator secret and
+        /// returns the code it shows right now.</summary>
+        public async Task<string> CurrentTotpAsync()
+        {
+            var secret = KeyGeneration.GenerateRandomKey(20);
+            await Store.MutateAsync(UserId, data =>
+                data.EncryptedTotpSecret = Totp.EncryptSecret(Base32Encoding.ToString(secret), UserId));
+            return new Totp(secret).ComputeTotp();
+        }
 
         public async Task AssertStateAsync(int failures, bool changed = false)
         {
