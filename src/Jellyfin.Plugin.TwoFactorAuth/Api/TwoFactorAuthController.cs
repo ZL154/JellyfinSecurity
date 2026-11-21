@@ -5053,7 +5053,8 @@ public class TwoFactorAuthController : ControllerBase
         return Ok(BuildPublicConfig(
             cfg,
             ComputePasswordLoginDisabledForRequest(cfg),
-            HeaderSignIn.Available(cfg, rawPeer, Request.Headers)));
+            HeaderSignIn.Available(cfg, rawPeer, Request.Headers),
+            resetLinkBaseKnown: _externalUrls.Resolve() is not null));
     }
 
     // [#298] When the last setup hint was logged. Anyone can call
@@ -5083,7 +5084,8 @@ public class TwoFactorAuthController : ControllerBase
     internal static object BuildPublicConfig(
         Jellyfin.Plugin.TwoFactorAuth.Configuration.PluginConfiguration cfg,
         bool passwordLoginDisabled,
-        bool proxySignInAvailable = false)
+        bool proxySignInAvailable = false,
+        bool resetLinkBaseKnown = true)
     {
         return new
         {
@@ -5109,9 +5111,12 @@ public class TwoFactorAuthController : ControllerBase
             passwordLoginDisabled,
             // [v2.5.11] (#71, ZEROX7) show the login-page "Forgot password?" link
             // only when recovery is enabled AND SMTP is configured.
+            // A reset link is only sent to a declared public address, so
+            // without one the link would lead nowhere.
             passwordRecoveryEnabled = cfg.EnablePasswordRecovery
                 && !string.IsNullOrEmpty(cfg.SmtpHost)
-                && !string.IsNullOrEmpty(cfg.SmtpFromAddress),
+                && !string.IsNullOrEmpty(cfg.SmtpFromAddress)
+                && resetLinkBaseKnown,
             // [v2.5.12] (#80, ZEROX7) sub-option: hide Jellyfin's native
             // forgot-password link (only meaningful when recovery is on).
             hideBuiltInForgotPassword = cfg.HideBuiltInForgotPassword,
@@ -5205,6 +5210,25 @@ public class TwoFactorAuthController : ControllerBase
     private static PasswordResetService? ResolvePasswordResetService(HttpContext ctx)
         => ctx.RequestServices.GetService(typeof(PasswordResetService)) as PasswordResetService;
 
+    // When the last "recovery needs a public address" warning was logged.
+    // Anyone can ask for a reset, so the warning is written at most once a
+    // minute.
+    private static long _resetNeedsPublicUrlTicks;
+
+    private void LogResetNeedsPublicUrl()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var last = System.Threading.Interlocked.Read(ref _resetNeedsPublicUrlTicks);
+        if (now - last < TimeSpan.TicksPerMinute
+            || System.Threading.Interlocked.CompareExchange(ref _resetNeedsPublicUrlTicks, now, last) != last)
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            "[2FA] Password recovery: no reset email was sent because this server has no public address configured. Set the plugin's Public base URL, or Jellyfin's published server URL, so reset links point at your server.");
+    }
+
     [HttpPost("PasswordReset/Request")]
     [AllowAnonymous]
     public async Task<IActionResult> RequestPasswordReset([FromBody] PasswordResetRequestBody body)
@@ -5213,12 +5237,26 @@ public class TwoFactorAuthController : ControllerBase
         if (svc is not null)
         {
             // [#216] This origin ends up in an email, opened on whatever
-            // device the person has. It must be the public address, and it was
-            // not even proxy-aware before.
-            var origin = _externalUrls.Resolve()
-                ?? $"{BypassEvaluator.ResolveScheme(HttpContext)}://{Request.Host}";
-            var ip = RateLimiter.ClientKey(HttpContext);
-            await svc.RequestResetAsync(body?.Identifier, origin, ip).ConfigureAwait(false);
+            // device the person has. It must be the public address.
+            // SECURITY: and only an address the administrator declared. The
+            // link carries the reset token, and the request's Host header is
+            // whatever the requester sent: built from it, a reset asked for
+            // someone else's account would mail them a link to the
+            // requester's site. With no public address configured, no link
+            // is sent at all.
+            var origin = _externalUrls.Resolve();
+            if (origin is null)
+            {
+                if (svc.IsEnabled())
+                {
+                    LogResetNeedsPublicUrl();
+                }
+            }
+            else
+            {
+                var ip = RateLimiter.ClientKey(HttpContext);
+                await svc.RequestResetAsync(body?.Identifier, origin, ip).ConfigureAwait(false);
+            }
         }
 
         // Always identical — anti-enumeration.
