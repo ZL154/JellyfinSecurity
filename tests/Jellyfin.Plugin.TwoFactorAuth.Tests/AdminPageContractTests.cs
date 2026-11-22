@@ -366,6 +366,28 @@ public class AdminPageContractTests
     }
 
     [Fact]
+    public void Unban_default_language_and_an_admins_own_allowlist_handle_the_step_up_answer()
+    {
+        var script = ResourceReader.ReadEmbeddedText(
+            "Jellyfin.Plugin.TwoFactorAuth.Pages.admin-script.js");
+        var setup = ResourceReader.ReadEmbeddedText(
+            "Jellyfin.Plugin.TwoFactorAuth.Pages.setup.html");
+
+        Assert.NotNull(script);
+        Assert.NotNull(setup);
+        // Unban and Admin/DefaultLanguage are step-up gated now. The unban goes
+        // through apiDelete (stepUpFetch) and reports a refusal; the language
+        // save moved off its raw fetch.
+        Assert.Contains("encodeURIComponent(btn.dataset.unban)).then(loadBans).catch(", script);
+        Assert.Contains("stepUpFetch(ApiClient.serverAddress() + '/TwoFactorAuth/Admin/DefaultLanguage'", script);
+        Assert.DoesNotContain("fetch(ApiClient.serverAddress() + '/TwoFactorAuth/Admin/DefaultLanguage'", script.Replace("stepUpFetch(", string.Empty));
+        // An admin's own allowlist on the setup page answers the admin gate's
+        // 403 with StepUp/Verify in the same session, then retries.
+        Assert.Contains("saveIpAllowlist(lines).then(", setup);
+        Assert.Contains("await api('POST', 'TwoFactorAuth/StepUp/Verify',", setup);
+    }
+
+    [Fact]
     public void Geo_settings_and_a_factor_left_out_of_the_score_reach_the_admin_page()
     {
         var page = ResourceReader.ReadEmbeddedText(

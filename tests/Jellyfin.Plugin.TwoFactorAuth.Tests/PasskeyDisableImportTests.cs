@@ -117,7 +117,7 @@ public class PasskeyDisableImportTests
         var envelope = Envelope(incoming, false);
         using var denied = await api.Client.PostAsJsonAsync("/TwoFactorAuth/Config/Import", new { envelope });
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
-        api.Challenges.MarkStepUpVerified(api.Admin);
+        api.Challenges.MarkStepUpVerified(api.Admin, api.Admin.ToString());
         using var refused = await api.Client.PostAsJsonAsync("/TwoFactorAuth/Config/Import", new { envelope });
         Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
         using var body = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());

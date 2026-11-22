@@ -70,7 +70,9 @@ public class PluginConfigStepUpFilter : IAsyncActionFilter
         }
 
         // Classify as ConfigChange — same level as our plugin-owned config endpoints.
-        if (_stepUp.NeedsStepUpToken(userId, StepUpAction.ConfigChange))
+        // SECURITY: the grant belongs to the session that stepped up, so pass
+        // the access token this request authenticated with.
+        if (_stepUp.NeedsStepUpToken(userId, StepUpService.SessionToken(context.HttpContext.User), StepUpAction.ConfigChange))
         {
             _logger.LogWarning(
                 "[2FA] Blocked plugin-config POST by admin {UserId} — step-up required",

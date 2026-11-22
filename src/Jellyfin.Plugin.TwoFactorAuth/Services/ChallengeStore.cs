@@ -148,20 +148,59 @@ public class ChallengeStore : IDisposable
     }
 
     /// <summary>Mark that this admin completed a fresh 2FA challenge for a
-    /// sensitive action. Valid for StepUpWindowSeconds (clamped 60-900).</summary>
-    public void MarkStepUpVerified(Guid userId)
+    /// sensitive action in the session authenticated by
+    /// <paramref name="sessionToken"/>. Valid for StepUpWindowSeconds
+    /// (clamped 60-900). Without a token nothing is recorded.</summary>
+    public void MarkStepUpVerified(Guid userId, string? sessionToken)
     {
+        // SECURITY: the grant used to be keyed by user id alone, so one
+        // step-up opened the window for every session of that admin,
+        // including a stolen one. Key it by the access token the request
+        // authenticated with, so only the session that proved the factor
+        // gets the window. No token means no session to bind to: record
+        // nothing (fail closed).
+        var key = StepUpKey(userId, sessionToken);
+        if (key is null) return;
         var seconds = Math.Clamp(
             Plugin.Instance?.Configuration?.StepUpWindowSeconds ?? 300, 60, 900);
-        _stepUpVerified[$"stepup:{userId:N}"] = DateTime.UtcNow.AddSeconds(seconds);
+        _stepUpVerified[key] = DateTime.UtcNow.AddSeconds(seconds);
         EnforceCap(_stepUpVerified);
     }
 
-    public bool IsStepUpVerified(Guid userId)
-        => _stepUpVerified.TryGetValue($"stepup:{userId:N}", out var exp) && exp > DateTime.UtcNow;
+    /// <summary>Whether the session authenticated by
+    /// <paramref name="sessionToken"/> holds a live step-up grant for this
+    /// admin. False without a token.</summary>
+    public bool IsStepUpVerified(Guid userId, string? sessionToken)
+    {
+        var key = StepUpKey(userId, sessionToken);
+        return key is not null
+            && _stepUpVerified.TryGetValue(key, out var exp) && exp > DateTime.UtcNow;
+    }
 
+    /// <summary>Drop every step-up grant this user holds, in all sessions.</summary>
     public void ClearStepUp(Guid userId)
-        => _stepUpVerified.TryRemove($"stepup:{userId:N}", out _);
+    {
+        var prefix = StepUpPrefix(userId);
+        foreach (var kv in _stepUpVerified)
+        {
+            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                _stepUpVerified.TryRemove(kv.Key, out _);
+            }
+        }
+    }
+
+    private static string StepUpPrefix(Guid userId) => $"stepup:{userId:N}:";
+
+    // SECURITY: the key holds a SHA-256 of the access token, never the token
+    // itself, so the in-memory map (a heap dump, a debugger) does not hand
+    // out live Jellyfin sessions.
+    private static string? StepUpKey(Guid userId, string? sessionToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionToken)) return null;
+        var hash = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sessionToken));
+        return StepUpPrefix(userId) + Convert.ToHexString(hash);
+    }
 
     // [v2.5.6] (round-5c): user-self step-up tokens. Distinct from
     // _stepUpVerified (which is admin-scope, set by MarkStepUpVerified)
@@ -517,7 +556,8 @@ public class ChallengeStore : IDisposable
     }
 
     // v2.5.0: short-lived per-admin "recently re-authenticated for a sensitive
-    // action" markers. Reuses this class's cleanup timer + cap infrastructure.
+    // action" markers, one per admin session (see StepUpKey). Reuses this
+    // class's cleanup timer + cap infrastructure.
     private readonly ConcurrentDictionary<string, DateTime> _stepUpVerified = new();
 
     // Seen PairConfirm signatures — prevents an attacker with a captured

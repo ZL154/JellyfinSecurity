@@ -119,12 +119,25 @@ public class SecurityController : ControllerBase
         {
             return Unauthorized();
         }
-        if (_stepUp.NeedsStepUpToken(adminId, action))
+        if (_stepUp.NeedsStepUpToken(adminId, StepUpService.SessionToken(User), action))
         {
             return StatusCode(StatusCodes.Status403Forbidden,
                 new { message = "Step-up authentication required.", stepUpRequired = true });
         }
         return null;
+    }
+
+    private bool? CurrentUserIsAdministrator()
+    {
+        if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var id)) return null;
+        try
+        {
+            return _userManager.GetUserById(id)?.HasPermission(PermissionKind.IsAdministrator);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
     }
 
     private Guid GetCurrentUserId()
@@ -2068,7 +2081,14 @@ public class SecurityController : ControllerBase
     [HttpDelete("IpBans/{ip}")]
     [Authorize(Policy = "RequiresElevation")]
     public ActionResult DeleteBan([FromRoute] string ip)
-        => _bans.Unban(ip) ? Ok() : NotFound();
+    {
+        // SECURITY: StepUpLevel.AllConfigChanges documents "single unban";
+        // lifting a ban re-opens the server to an address the ban service
+        // or an admin flagged, so a hijacked admin session must step up.
+        var guard = StepUpGuard(StepUpAction.Unban);
+        if (guard is not null) return guard;
+        return _bans.Unban(ip) ? Ok() : NotFound();
+    }
 
     // =========================================================================
     // PER-USER IP ALLOWLIST
@@ -2091,6 +2111,20 @@ public class SecurityController : ControllerBase
     [Authorize]
     public async Task<ActionResult> SetMyAllowlist([FromBody, Required] IpAllowlistRequest req)
     {
+        // SECURITY: an administrator's own allowlist is an allowlist edit
+        // under StepUpLevel.AllConfigChanges; a hijacked admin session could
+        // otherwise lift the restriction or pin the account to the
+        // attacker's network. The admin
+        // step-up policy governs admin sessions only, so a regular user's
+        // own allowlist stays as it was.
+        var isAdmin = CurrentUserIsAdministrator();
+        if (isAdmin is null) return Unauthorized();
+        if (isAdmin.Value)
+        {
+            var guard = StepUpGuard(StepUpAction.ConfigChange);
+            if (guard is not null) return guard;
+        }
+
         // Validate each CIDR before persisting — bad input here would silently
         // never match any IP and effectively soft-lock the user out of their
         // own account, which is much worse than a 400.
@@ -2120,6 +2154,12 @@ public class SecurityController : ControllerBase
     [Authorize(Policy = "RequiresElevation")]
     public async Task<ActionResult> SetUserAllowlist([FromRoute] Guid userId, [FromBody, Required] IpAllowlistRequest req)
     {
+        // SECURITY: allowlist edit, covered by StepUpLevel.AllConfigChanges.
+        // Clearing a user's allowlist lifts a network restriction, and
+        // setting one can lock that user out.
+        var guard = StepUpGuard(StepUpAction.ConfigChange);
+        if (guard is not null) return guard;
+
         foreach (var cidr in req.Cidrs)
         {
             if (!IsValidCidr(cidr))

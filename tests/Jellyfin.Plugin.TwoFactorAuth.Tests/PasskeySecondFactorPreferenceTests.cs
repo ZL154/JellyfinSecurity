@@ -420,7 +420,12 @@ internal sealed class PreferenceTestAuth : AuthenticationHandler<AuthenticationS
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
         if (!Guid.TryParse(Request.Headers["X-Test-User"], out var id)) return Task.FromResult(AuthenticateResult.NoResult());
-        var identity = new ClaimsIdentity(new[] { new Claim("Jellyfin-UserId", id.ToString()) }, Scheme.Name);
+        // [GHSA-8f2c] Step-up grants are now bound to the session token. Give
+        // the authenticated principal a stable Jellyfin-Token so step-up marks
+        // and checks line up with the token the request actually carries.
+        var identity = new ClaimsIdentity(
+            new[] { new Claim("Jellyfin-UserId", id.ToString()), new Claim("Jellyfin-Token", id.ToString()) },
+            Scheme.Name);
         if (Request.Headers["X-Test-Elevated"] == "true") identity.AddClaim(new Claim("elevated", "true"));
         var principal = new ClaimsPrincipal(identity);
         return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name)));

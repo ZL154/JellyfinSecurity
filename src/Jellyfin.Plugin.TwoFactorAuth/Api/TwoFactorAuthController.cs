@@ -198,7 +198,7 @@ public class TwoFactorAuthController : ControllerBase
     private ActionResult? StepUpGuard(StepUpAction action)
     {
         var adminId = GetCurrentUserId();
-        if (_stepUp.NeedsStepUpToken(adminId, action))
+        if (_stepUp.NeedsStepUpToken(adminId, StepUpService.SessionToken(User), action))
         {
             return StatusCode(StatusCodes.Status403Forbidden,
                 new { message = "Step-up authentication required.", stepUpRequired = true });
@@ -1713,6 +1713,15 @@ public class TwoFactorAuthController : ControllerBase
     {
         var userId = GetCurrentUserId();
 
+        // SECURITY: the grant is bound to this request's access token (see
+        // ChallengeStore.MarkStepUpVerified). Without one there is nothing to
+        // bind it to, so refuse before any proof is spent.
+        var sessionToken = StepUpService.SessionToken(User);
+        if (sessionToken is null)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Step-up needs an authenticated session." });
+        }
+
         // Rate-limit step-up verification per user to prevent brute-forcing the
         // 6-digit TOTP space from a compromised admin session token. Mirrors the
         // per-user bucket used by the main Verify endpoint (15 attempts / 15 min).
@@ -1775,7 +1784,7 @@ public class TwoFactorAuthController : ControllerBase
                 ud.LastUsedTotpStep = userData.LastUsedTotpStep;
             }
         }).ConfigureAwait(false);
-        _challengeStore.MarkStepUpVerified(userId);
+        _challengeStore.MarkStepUpVerified(userId, sessionToken);
         return Ok(new { verified = true });
     }
 
@@ -4775,6 +4784,12 @@ public class TwoFactorAuthController : ControllerBase
     [Authorize(Policy = "RequiresElevation")]
     public IActionResult SetDefaultLanguage([FromBody] DefaultLanguageRequest request)
     {
+        // SECURITY: a plugin settings write, the same as the generic
+        // /Plugins/{id}/Configuration save PluginConfigStepUpFilter gates;
+        // StepUpLevel.AllConfigChanges covers any settings change.
+        var guard = StepUpGuard(StepUpAction.ConfigChange);
+        if (guard is not null) return guard;
+
         if (string.IsNullOrWhiteSpace(request?.DefaultLanguage))
         {
             return BadRequest(new { message = "defaultLanguage required" });
@@ -5874,6 +5889,11 @@ public class TwoFactorAuthController : ControllerBase
     [Authorize(Policy = "RequiresElevation")]
     public async Task<IActionResult> SetMaxSessions([FromRoute] Guid userId, [FromBody, Required] MaxSessionsRequest req)
     {
+        // SECURITY: an admin settings change on another user's account
+        // (their concurrent-session cap), covered by StepUpLevel.AllConfigChanges.
+        var guard = StepUpGuard(StepUpAction.ConfigChange);
+        if (guard is not null) return guard;
+
         if (req.Max.HasValue && (req.Max.Value < 0 || req.Max.Value > 100))
             return BadRequest(new { message = "Max must be 0-100 or null" });
         await _store.MutateAsync(userId, ud => ud.MaxConcurrentSessions = req.Max).ConfigureAwait(false);

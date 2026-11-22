@@ -1159,15 +1159,33 @@
                 document.getElementById('ipAllowlistInput').value = (cidrs || []).join('\n');
             }).catch(function() { /* silent */ });
         }
+        // An administrator's own allowlist falls under the admin step-up policy
+        // (StepUpLevel.AllConfigChanges). That gate wants a StepUp/Verify in
+        // this session, not a code in the request body, so on its 403 prompt
+        // for a proof, verify it, and retry the save once.
+        async function saveIpAllowlist(lines) {
+            try {
+                return await api('PUT', 'TwoFactorAuth/IpAllowlist', { Cidrs: lines });
+            } catch (e) {
+                if (!(e && e.status === 403 && e.body && e.body.stepUpRequired)) throw e;
+                await refreshFactors().catch(function() {});
+                var step = await tfaPromptForCode({});
+                if (!step) { var err = new Error('cancelled'); err.cancelled = true; throw err; }
+                await api('POST', 'TwoFactorAuth/StepUp/Verify',
+                    step.stepUpToken ? { StepUpToken: step.stepUpToken } : { Code: step.code });
+                return await api('PUT', 'TwoFactorAuth/IpAllowlist', { Cidrs: lines });
+            }
+        }
         document.getElementById('btnSaveAllowlist').addEventListener('click', function() {
             var lines = document.getElementById('ipAllowlistInput').value
                 .split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
             var status = document.getElementById('allowlistStatus');
             status.style.color = '#888'; status.textContent = _tr('tfa.admin.common.saving', 'Saving…');
-            api('PUT', 'TwoFactorAuth/IpAllowlist', { Cidrs: lines }).then(function() {
+            saveIpAllowlist(lines).then(function() {
                 status.style.color = '#4caf50'; status.textContent = '✓ ' + _tr('tfa.setup.allowlist.saved', 'Saved');
                 setTimeout(function() { status.textContent = ''; }, 2000);
             }).catch(function(err) {
+                if (err && err.cancelled) { status.textContent = ''; return; }
                 status.style.color = '#f44336';
                 status.textContent = '✗ ' + (err.message || _tr('tfa.admin.common.save_failed', 'Save failed'));
             });

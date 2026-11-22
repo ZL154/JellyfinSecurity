@@ -26,7 +26,7 @@ public class PasskeysEnabledEntryPointTests
         var proof = api.Fixture.Challenges.MintUserStepUpToken(api.Fixture.User.Id);
         using var accepted = await api.Client.PostAsJsonAsync("/TwoFactorAuth/StepUp/Verify", new { stepUpToken = proof });
         Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
-        Assert.True(api.Fixture.Challenges.IsStepUpVerified(api.Fixture.User.Id));
+        Assert.True(api.Fixture.Challenges.IsStepUpVerified(api.Fixture.User.Id, api.Fixture.User.Id.ToString()));
         using var replay = await api.Client.PostAsJsonAsync("/TwoFactorAuth/StepUp/Verify", new { stepUpToken = proof });
         Assert.Equal(HttpStatusCode.Forbidden, replay.StatusCode);
     }

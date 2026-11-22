@@ -149,7 +149,7 @@ public class PasskeyDisableSaveTests
         using var malformed = new StringContent("not-json", Encoding.UTF8, "application/json");
         using var stillDenied = await api.Client.PostAsync(PasskeyDisableSaveApi.SavePath, malformed);
         Assert.Equal(HttpStatusCode.Forbidden, stillDenied.StatusCode);
-        api.Challenges.MarkStepUpVerified(api.Admin);
+        api.Challenges.MarkStepUpVerified(api.Admin, api.Admin.ToString());
         using var conflict = await api.SaveAsync(incoming);
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
         Assert.True(api.Config.PasskeysEnabled);

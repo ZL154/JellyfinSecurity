@@ -1,4 +1,5 @@
 using System;
+using System.Security.Claims;
 using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Models;
 using Microsoft.Extensions.Logging;
@@ -151,12 +152,28 @@ public class StepUpService
         return (int)level >= (int)minLevel;
     }
 
+    /// <summary>The claim Jellyfin's CustomAuthenticationHandler puts the
+    /// request's access token in (Jellyfin.Api.Constants.InternalClaimTypes.Token,
+    /// the same value on 10.11 and 12). Jellyfin.Api ships no NuGet package,
+    /// so the literal is repeated here, as "Jellyfin-UserId" is elsewhere.</summary>
+    internal const string SessionTokenClaim = "Jellyfin-Token";
+
+    /// <summary>The access token Jellyfin authenticated this request with,
+    /// or null when the principal carries none.</summary>
+    public static string? SessionToken(ClaimsPrincipal? user)
+    {
+        var token = user?.FindFirst(SessionTokenClaim)?.Value;
+        return string.IsNullOrWhiteSpace(token) ? null : token;
+    }
+
     /// <summary>Config-reading wrapper for controllers. Returns true if the
-    /// action requires step-up AND the admin has no valid step-up token.</summary>
-    public bool NeedsStepUpToken(Guid adminUserId, StepUpAction action)
+    /// action requires step-up AND the admin's current session (identified
+    /// by <paramref name="sessionToken"/>) holds no valid step-up grant. A
+    /// missing token never counts as verified.</summary>
+    public bool NeedsStepUpToken(Guid adminUserId, string? sessionToken, StepUpAction action)
     {
         var level = Plugin.Instance?.Configuration?.StepUpLevel ?? StepUpLevel.Off;
         if (!RequiresStepUp(level, action)) return false;
-        return !_challenges.IsStepUpVerified(adminUserId);
+        return !_challenges.IsStepUpVerified(adminUserId, sessionToken);
     }
 }

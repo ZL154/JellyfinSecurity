@@ -1544,7 +1544,9 @@
                         var lang = sel.value || 'en';
                         status.style.color = '#888';
                         status.textContent = _tr('tfa.admin.common.saving', 'Saving…');
-                        fetch(ApiClient.serverAddress() + '/TwoFactorAuth/Admin/DefaultLanguage', {
+                        // The endpoint is step-up gated (ConfigChange), so it goes
+                        // through stepUpFetch like the other settings writes.
+                        stepUpFetch(ApiClient.serverAddress() + '/TwoFactorAuth/Admin/DefaultLanguage', {
                             method: 'POST',
                             headers: getHeaders(),
                             body: JSON.stringify({ defaultLanguage: lang })
@@ -1552,11 +1554,14 @@
                             if (r.ok) {
                                 status.style.color = '#4caf50';
                                 status.textContent = '✓ ' + _tr('tfa.admin.settings.saved', 'Saved');
-                            } else {
-                                status.style.color = '#f44336';
-                                status.textContent = '✗ ' + _tr('tfa.admin.common.save_failed', 'Save failed');
+                                setTimeout(function() { status.style.color = ''; status.textContent = ''; }, 3500);
+                                return;
                             }
-                            setTimeout(function() { status.style.color = ''; status.textContent = ''; }, 3500);
+                            return failureMessage(r).then(function(why) {
+                                status.style.color = '#f44336';
+                                status.textContent = '✗ ' + _tr('tfa.admin.common.save_failed', 'Save failed') + (why ? ': ' + why : '');
+                                setTimeout(function() { status.style.color = ''; status.textContent = ''; }, 3500);
+                            });
                         }).catch(function() {
                             status.style.color = '#f44336';
                             status.textContent = '✗ ' + _tr('tfa.admin.common.save_failed', 'Save failed');
@@ -2279,7 +2284,13 @@
                         }).join('');
                         body.querySelectorAll('[data-unban]').forEach(function(btn) {
                             btn.addEventListener('click', function() {
-                                apiDelete('TwoFactorAuth/IpBans/' + encodeURIComponent(btn.dataset.unban)).then(loadBans);
+                                // Unban is step-up gated; apiDelete prompts, and a cancelled
+                                // or refused prompt lands here instead of an unhandled rejection.
+                                apiDelete('TwoFactorAuth/IpBans/' + encodeURIComponent(btn.dataset.unban)).then(loadBans).catch(function(err) {
+                                    failureMessage(err).then(function(why) {
+                                        alert(_tr('tfa.admin.common.error', 'An error occurred. Check that step-up is satisfied.') + (why ? '\n' + why : ''));
+                                    });
+                                });
                             });
                         });
                     }).catch(function() {
