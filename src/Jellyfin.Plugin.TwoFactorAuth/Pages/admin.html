@@ -430,7 +430,7 @@
                             </div>
                             <div class="tfa-row tfa-row-stack">
                                 <label><input type="checkbox" id="ssoSyncEmail" is="emby-checkbox" /> <span data-i18n-key="tfa.admin.sso.opt_sync_email">Fill the user's email from the IdP on sign-in</span></label>
-                                <div class="tfa-help" data-i18n-key="tfa.admin.sso.sync_email_help">On sign-in, copy the IdP email into the Jellyfin user's email field (used for email OTP and shown in the Users tab) when it isn't already set. An email you entered manually is never overwritten.</div>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.sso.sync_email_help">On sign-in, copy the IdP email into the Jellyfin user's email field (used for email OTP and shown in the Users tab) when it isn't already set. An email you entered manually is never overwritten. Only an address the IdP marks verified (email_verified) is copied; with a custom email claim, it must also match the verified email claim. Otherwise the field stays blank and the server log says why.</div>
                             </div>
                             <div class="tfa-row">
                                 <label data-i18n-key="tfa.admin.sso.lbl_acr">acr_values (optional)</label>
@@ -820,6 +820,14 @@
                                     <span data-i18n-key="tfa.admin.hardening.links_below_qc_label">Show the SSO / 2FA / passkey links below the "Use Quick Connect" button</span>
                                 </label>
                                 <div class="tfa-help" data-i18n-key="tfa.admin.hardening.links_below_qc_help">Moves the plugin's injected login links beneath Jellyfin's Quick Connect button instead of directly under Sign In. Purely cosmetic; leave off to keep the default placement.</div>
+                            </div>
+                            <!-- [#348]: the server's Branding CSS on the plugin's own pages. -->
+                            <div class="tfa-row tfa-row-stack" style="margin-top:10px;">
+                                <label class="tfa-check-label">
+                                    <input type="checkbox" id="cfgApplyBrandingCss" is="emby-checkbox" />
+                                    <span data-i18n-key="tfa.admin.hardening.apply_branding_css_label">Apply the server's custom CSS (Dashboard → Branding) to this plugin's own pages</span>
+                                </label>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.hardening.apply_branding_css_help">The sign-in, challenge, Setup, pairing and password pages are served by this plugin and don't load Jellyfin's web client, so that CSS never reached them. When on, it is added after their own styles. Rules for elements such as body, input or button then apply here too; to style only these pages, start your selectors with body.tfa-page (see the README).</div>
                             </div>
                         </div>
 
