@@ -124,7 +124,8 @@ function challengedBrowser({mount = '/jellyfin', apiReady = false, pluginPage = 
     };
     const context = {
         URL, Response, Request, Headers, navigator: {userAgent: 'Firefox'}, console: {log() {}},
-        document: {readyState: 'loading', addEventListener() {}},
+        document: {readyState: 'loading', addEventListener() {},
+            createElement: () => { let h = ''; return {set href(v) { h = new URL(v, ORIGIN).href; }, get href() { return h; }}; }},
         location: {origin: ORIGIN, pathname: mount + (pluginPage ? '/TwoFactorAuth/Login' : webRoute),
             hash: '#/home', set href(url) { navigations.push(url); }},
         sessionStorage,
