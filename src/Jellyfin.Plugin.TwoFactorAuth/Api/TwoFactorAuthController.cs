@@ -1178,7 +1178,9 @@ public class TwoFactorAuthController : ControllerBase
         Response.Headers.CacheControl = "no-store, no-cache, must-revalidate, max-age=0";
         Response.Headers.Pragma = "no-cache";
         Response.Headers.Expires = "0";
-        return Content(js, "application/javascript; charset=utf-8");
+        var config = Plugin.Instance?.Configuration;
+        var disabled = config is not null && ComputePasswordLoginDisabledForRequest(config);
+        return Content($"window.__tfaPasswordLoginDisabled = {(disabled ? "true" : "false")};\n{js}", "application/javascript; charset=utf-8");
     }
 
     private IActionResult ServeEmbeddedPage(string filename)
@@ -5194,7 +5196,7 @@ public class TwoFactorAuthController : ControllerBase
     /// LockoutMessageMiddleware minus the admin check (unknowable pre-login).</summary>
     private bool ComputePasswordLoginDisabledForRequest(Jellyfin.Plugin.TwoFactorAuth.Configuration.PluginConfiguration cfg)
     {
-        if (!cfg.DisablePasswordLogin)
+        if (!cfg.Enabled || !cfg.DisablePasswordLogin)
         {
             return false;
         }
