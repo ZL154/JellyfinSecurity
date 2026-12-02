@@ -710,8 +710,9 @@ public class TwoFactorAuthController : ControllerBase
             var totpEnabled = userData.TotpEnabled && userData.TotpVerified;
             var hasPasskey = PasskeyPolicy.HasUsable(userData, config ?? new Configuration.PluginConfiguration());
             var isAdmin = user.HasPermission(PermissionKind.IsAdministrator);
+            // The portal must protect any real password the session manager accepts.
             var needsChallenge = SignInChallengePolicy.RequiresChallenge(
-                userData, config ?? new Configuration.PluginConfiguration(), isAdmin);
+                userData, config ?? new Configuration.PluginConfiguration(), isAdmin, accountPasswordSignInUnavailable: false);
             var deviceId = HttpContext.Request.Headers["X-Emby-Device-Id"].FirstOrDefault()
                 ?? Guid.NewGuid().ToString("N");
             var deviceName = HttpContext.Request.Headers["X-Emby-Device-Name"].FirstOrDefault()
@@ -2409,9 +2410,12 @@ public class TwoFactorAuthController : ControllerBase
         var data = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
         var jellyfinUser = _userManager.GetUserById(userId);
         var isLockedOut = await _store.IsLockedOutAsync(userId).ConfigureAwait(false);
-        var cfg = Plugin.Instance?.Configuration;
+        var plugin = Plugin.Instance;
+        var cfg = plugin?.Configuration;
+        var passwordUnavailable = plugin?.AccountPasswordSignInUnavailable(jellyfinUser) == true;
         var signInReason = SignInChallengePolicy.GetReason(data, cfg ?? new Configuration.PluginConfiguration(),
-            jellyfinUser is null || jellyfinUser.HasPermission(PermissionKind.IsAdministrator));
+            jellyfinUser is null || jellyfinUser.HasPermission(PermissionKind.IsAdministrator),
+            passwordUnavailable);
         return Ok(new UserTwoFactorStatus
         {
             UserId = userId,
@@ -2423,6 +2427,7 @@ public class TwoFactorAuthController : ControllerBase
             IsLockedOut = isLockedOut,
             PasskeyCount = data.Passkeys.Count,
             PasskeyRequiresSecondFactor = data.PasskeyRequiresSecondFactor,
+            AccountPasswordSignInUnavailable = passwordUnavailable,
             PasswordSignInRequiresSecondFactor = signInReason != "none",
             PasswordSignInSecondFactorReason = signInReason,
             // [v2.5.6] (round-5 fix D): surface the admin's mode + per-user
@@ -2458,7 +2463,8 @@ public class TwoFactorAuthController : ControllerBase
         var jellyfinUsers = EnumerateAllUsers().ToList();
         var result = new List<UserTwoFactorStatus>(jellyfinUsers.Count);
 
-        var cfg = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+        var plugin = Plugin.Instance;
+        var cfg = plugin?.Configuration ?? new Configuration.PluginConfiguration();
         foreach (var ju in jellyfinUsers)
         {
             if (ju.Id == Guid.Empty) continue;
@@ -2490,7 +2496,9 @@ public class TwoFactorAuthController : ControllerBase
                 isLockedOut = false;
             }
 
-            var signInReason = SignInChallengePolicy.GetReason(data, cfg, ju.HasPermission(PermissionKind.IsAdministrator));
+            var passwordUnavailable = plugin?.AccountPasswordSignInUnavailable(ju) == true;
+            var signInReason = SignInChallengePolicy.GetReason(data, cfg, ju.HasPermission(PermissionKind.IsAdministrator),
+                passwordUnavailable);
             result.Add(new UserTwoFactorStatus
             {
                 UserId = ju.Id,
@@ -2502,6 +2510,7 @@ public class TwoFactorAuthController : ControllerBase
                 IsLockedOut = isLockedOut,
                 PasskeyCount = data.Passkeys.Count,
                 PasskeyRequiresSecondFactor = data.PasskeyRequiresSecondFactor,
+                AccountPasswordSignInUnavailable = passwordUnavailable,
                 PasswordSignInRequiresSecondFactor = signInReason != "none",
                 PasswordSignInSecondFactorReason = signInReason,
             });
