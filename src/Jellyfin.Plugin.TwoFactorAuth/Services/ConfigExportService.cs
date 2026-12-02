@@ -21,12 +21,14 @@ public class ConfigExportService
     private readonly SecurityScoreService _score;
     private readonly ILogger<ConfigExportService> _logger;
     private readonly Func<PluginConfiguration> _configAccessor;
+    private readonly PasskeyDisableGuard _passkeyDisableGuard;
 
     public ConfigExportService(
         UserTwoFactorStore store,
         SecurityScoreService score,
-        ILogger<ConfigExportService> logger)
-        : this(store, score, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration())
+        ILogger<ConfigExportService> logger,
+        PasskeyDisableGuard passkeyDisableGuard)
+        : this(store, score, logger, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), passkeyDisableGuard)
     {
     }
 
@@ -34,12 +36,17 @@ public class ConfigExportService
         UserTwoFactorStore store,
         SecurityScoreService score,
         ILogger<ConfigExportService> logger,
-        Func<PluginConfiguration> configAccessor)
+        Func<PluginConfiguration> configAccessor,
+        PasskeyDisableGuard? passkeyDisableGuard = null)
     {
         _store = store;
         _score = score;
         _logger = logger;
         _configAccessor = configAccessor;
+        // The isolated configuration test seam has no Jellyfin user manager.
+        // Keep its guard conservative: every stored user counts, named by GUID,
+        // and none is taken for an administrator, which can only list more users.
+        _passkeyDisableGuard = passkeyDisableGuard ?? new PasskeyDisableGuard(store, id => new PasskeyAccount(id.ToString("N"), false));
     }
 
     public async Task<ExportEnvelope> BuildConfigOnlyExportAsync()
@@ -302,7 +309,8 @@ public class ConfigExportService
             catch (System.Text.Json.JsonException ex) { return new ImportResult(false, $"Decrypted payload malformed: {ex.Message}"); }
             if (full is null) return new ImportResult(false, "Decrypted payload was null");
 
-            await ApplyConfigurationAsync(full.Configuration).ConfigureAwait(false);
+            var (refusal, _) = await ApplyConfiguration(full.Configuration, full.Users).ConfigureAwait(false);
+            if (refusal is not null) return refusal;
             if (full.Users.Count > 0)
             {
                 foreach (var u in full.Users)
@@ -326,7 +334,8 @@ public class ConfigExportService
             catch (System.Text.Json.JsonException ex) { return new ImportResult(false, $"Payload malformed: {ex.Message}"); }
             if (plain is null) return new ImportResult(false, "Payload was null");
 
-            var retired = await ApplyConfigurationAsync(plain.Configuration).ConfigureAwait(false);
+            var (refusal, retired) = await ApplyConfiguration(plain.Configuration).ConfigureAwait(false);
+            if (refusal is not null) return refusal;
             if (retired > 0)
                 warnings.Add($"Account links retired for {retired} user(s) whose OIDC provider changed; they link again from Setup");
             if (plain.RedactedFields.Count > 0)
@@ -336,11 +345,12 @@ public class ConfigExportService
         return new ImportResult(true, null, warnings);
     }
 
-    /// <summary>Apply an imported configuration. Account links under OIDC
-    /// slugs whose provider changes are retired first
-    /// (<see cref="OidcLinkRetirement"/>). Returns the number of users whose
-    /// links were retired.</summary>
-    private async Task<int> ApplyConfigurationAsync(PluginConfiguration imported)
+    /// <summary>Apply an imported configuration. Refuses (non-null refusal) when
+    /// disabling passkeys would lock a user out; otherwise applies it. Account
+    /// links under OIDC slugs whose provider changes are retired first
+    /// (<see cref="OidcLinkRetirement"/>). Returns the refusal (null on success)
+    /// and the number of users whose links were retired.</summary>
+    private async Task<(ImportResult? Refusal, int Retired)> ApplyConfiguration(PluginConfiguration imported, IReadOnlyList<UserTwoFactorData>? replacements = null)
     {
         var live = _configAccessor();
         var json = System.Text.Json.JsonSerializer.Serialize(imported);
@@ -354,6 +364,14 @@ public class ConfigExportService
         // or zero out numeric thresholds. We sanitize each field rather
         // than reject the whole import.
         SanitizeImportedConfig(clone);
+        try
+        {
+            await _passkeyDisableGuard.EnsureCanApplyAsync(live, clone, replacements).ConfigureAwait(false);
+        }
+        catch (PasskeyDisableException refusal)
+        {
+            return (new ImportResult(false, refusal.Message), 0);
+        }
 
         var changedProviders = OidcLinkRetirement.ChangedProviderIds(live.OidcProviders, clone.OidcProviders);
         var retired = await OidcLinkRetirement.RetireAsync(_store, changedProviders, "configuration imported").ConfigureAwait(false);
@@ -375,7 +393,7 @@ public class ConfigExportService
 
         Plugin.Instance?.SaveConfiguration();
         _logger.LogInformation("Plugin configuration applied from import");
-        return retired.Count;
+        return (null, retired.Count);
     }
 
     private void SanitizeImportedConfig(PluginConfiguration c)
