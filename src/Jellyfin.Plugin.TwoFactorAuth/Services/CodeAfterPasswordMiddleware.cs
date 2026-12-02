@@ -242,7 +242,11 @@ public class CodeAfterPasswordMiddleware
         var address = AppSignInCodeService.ClientAddress(config, context.Connection.RemoteIpAddress?.ToString(), context.Request.Headers);
         if (!address.Known)
         {
-            _logger.LogInformation("[2FA] Sign-in code alone refused for '{User}': the client's own address isn't known", user.Username);
+            _logger.LogInformation(
+                "[2FA] Sign-in code alone refused for '{User}': the plugin can't see the client's own address. "
+                + "Behind a reverse proxy, add the proxy to the trusted-proxy CIDRs so the forwarded client address is read; "
+                + "until then, the client must sign in with the password followed by the code (code-alone stays off for it).",
+                user.Username);
             return Acceptance.None;
         }
 
