@@ -93,7 +93,7 @@ test('the message follows the page language', async () => {
 test('every translation carries the status and the path to check', () => {
     const dir = new URL('translations/', pages);
     const files = readdirSync(dir).filter(name => name.endsWith('.json'));
-    assert.equal(files.length, 8);
+    assert.equal(files.length, 9);
     for (const name of files) {
         const text = JSON.parse(readFileSync(new URL(name, dir), 'utf8'))['tfa.error.proxy_replaced'];
         assert.equal(typeof text, 'string', name);

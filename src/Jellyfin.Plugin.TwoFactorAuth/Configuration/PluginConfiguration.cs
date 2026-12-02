@@ -189,7 +189,9 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>[v2.5.7] (issue #48 feature request, Gaarindor): when true,
     /// inject.js skips injecting the "Sign in with passkey" button on the
     /// main login page. Set both this and HideBuiltInTwoFactorButton to true
-    /// for OIDC-only mode where only IdP provider buttons remain.</summary>
+    /// for OIDC-only mode where only IdP provider buttons remain. It only hides
+    /// the button: passkeys stay usable. To turn them off, use
+    /// <see cref="PasskeysEnabled"/>.</summary>
     public bool HideBuiltInPasskeyButton { get; set; }
 
     /// <summary>[#247] OIDC-only mode for the account page: setup.html hides
@@ -281,6 +283,19 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool HeaderSignInAllowAdmins { get; set; }
 
     public bool EmailOtpEnabled { get; set; } = true;
+
+    /// <summary>[#345] Whether passkeys can be used on this server. On by
+    /// default, so upgrading changes nothing. When off, the server refuses
+    /// passkey registration, passwordless passkey sign-in, the passkey answer
+    /// to the sign-in challenge and passkey step-up, and a stored passkey no
+    /// longer counts as a factor anywhere (challenge, enrollment, step-up, score).
+    /// Turning it off is refused while a user would be left with no other way
+    /// to answer the sign-in challenge, so nobody silently drops to password
+    /// only or to an enrollment that whoever holds the password could complete.
+    /// Stored passkeys and each user's PasskeyRequiresSecondFactor are kept,
+    /// so turning it back on restores them as they were. Unlike
+    /// <see cref="HideBuiltInPasskeyButton"/>, this is enforced by the server.</summary>
+    public bool PasskeysEnabled { get; set; } = true;
 
     /// <summary>v2.4: opt-in Have I Been Pwned password check on successful
     /// sign-in. Uses the public api.pwnedpasswords.com k-anonymity range API
@@ -672,11 +687,24 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>[#258] The server's geographic checks are done outside this
     /// plugin (a WAF, CrowdSec, a firewall). Off by default. On, the security
     /// score leaves impossible-travel detection out of the total while it is
-    /// off or has no GeoIpCityDbPath, instead of counting it as failed. It
-    /// never removes the credit the factor earns when the detector is enabled
-    /// with a city database path, and it does not turn either detector on or
-    /// off.</summary>
+    /// off or has no city database (no GeoIpCityDbPath, and [#351]
+    /// <see cref="GeoIpAutoUpdate"/> off), instead of counting it as failed.
+    /// It never removes the credit the factor earns when the detector is
+    /// enabled with a city database, and it does not turn either detector on
+    /// or off.</summary>
     public bool GeoProtectionHandledExternally { get; set; }
+
+    /// <summary>[#351] Download the GeoIP databases instead of reading the
+    /// paths above. Off by default. On, the "Update GeoIP databases" scheduled
+    /// task fetches DB-IP's free Lite databases (Creative Commons Attribution
+    /// 4.0, no account needed) into the plugin's data folder: ASN and Country
+    /// while suspicious-login detection is on, City while impossible-travel
+    /// detection is on. It runs at startup, every 24 hours and right after
+    /// this is switched on, and it takes each monthly release once DB-IP
+    /// publishes it. While this is on, <see cref="GeoIpAsnDbPath"/>,
+    /// <see cref="GeoIpCountryDbPath"/> and <see cref="GeoIpCityDbPath"/> are
+    /// kept but not read.</summary>
+    public bool GeoIpAutoUpdate { get; set; }
 
     /// <summary>Optional Ed25519 private key (PEM) for signing webhook bodies
     /// asymmetrically. Receivers verify with the matching public key. Empty =
