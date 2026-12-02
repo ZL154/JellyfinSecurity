@@ -89,6 +89,6 @@ public class PublicConfigShapeTests
             supportedLanguages = new[] { "en", "de", "es", "fr", "it", "ja", "pl", "pt", "zh" }
         };
         Assert.Equal("en", resp.defaultLanguage);
-        Assert.Equal(8, resp.supportedLanguages.Length);
+        Assert.Equal(9, resp.supportedLanguages.Length);
     }
 }
