@@ -33,7 +33,7 @@ public class CrsResponseRuleTests
 
         Assert.Contains(PagePrefix + "admin.html", resources);
         Assert.Contains(PagePrefix + "translations.en.json", resources);
-        Assert.Equal(8, resources.Count(n => n.StartsWith(PagePrefix + "translations.", StringComparison.Ordinal)));
+        Assert.Equal(9, resources.Count(n => n.StartsWith(PagePrefix + "translations.", StringComparison.Ordinal)));
         var matching = resources
             .Select(resource => (resource, match: Crs953101.Match(ResourceReader.ReadEmbeddedText(resource) ?? string.Empty)))
             .Where(hit => hit.match.Success)

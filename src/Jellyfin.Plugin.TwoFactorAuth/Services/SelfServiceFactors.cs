@@ -18,7 +18,7 @@ internal static class SelfServiceFactors
 {
     internal static bool HasAny(UserTwoFactorData data, PluginConfiguration config)
         => (data.TotpEnabled && data.TotpVerified)
-           || data.Passkeys.Count > 0
+           || PasskeyPolicy.HasUsable(data, config)
            // A retired link can no longer re-authenticate the user.
            || data.SsoLinks.Any(l => !l.IsRetired)
            || (config.EmailOtpEnabled
