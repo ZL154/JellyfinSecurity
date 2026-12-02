@@ -15,6 +15,7 @@ using System.Threading.Tasks;
 using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
+using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Models;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Library;
@@ -48,7 +49,13 @@ public class OidcService : IDisposable
         // caller has to read it as "this provider cannot do RP logout", never
         // as an error. Trailing optional parameter so the existing positional
         // construction below stays untouched.
-        string EndSessionEndpoint = "");
+        string EndSessionEndpoint = "",
+        // The provider's configured discovery URL this document was read for,
+        // so a sign-in can tell the provider was re-pointed meanwhile.
+        string SourceDiscoveryUrl = "",
+        // The cache slot this document was read for, taken before any await.
+        // Signing keys fetched for it go in the same slot.
+        string CacheKey = "");
 
     private record PendingFlow(
         string ProviderId,
@@ -171,6 +178,7 @@ public class OidcService : IDisposable
         _serverConfig = serverConfig;
         _libraryManager = libraryManager;
         _cleanupTimer = new Timer(_ => SweepPending(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
+        OutboundCheck = EnsureSafeOutboundAsync;
     }
 
     public void Dispose()
@@ -192,6 +200,7 @@ public class OidcService : IDisposable
     public async Task<(string AuthUrl, string State)> BeginAsync(
         OidcProvider provider, string redirectUri, string returnUrl)
     {
+        provider = provider.Snapshot();
         // SECURITY [v2.5.9] (audit medium): coerce returnUrl to a safe
         // site-relative path BEFORE storing it in the pending flow. An
         // attacker-supplied absolute or protocol-relative URL would otherwise
@@ -256,6 +265,7 @@ public class OidcService : IDisposable
     public async Task<CallbackResult> CompleteAsync(
         OidcProvider provider, string code, string state, string redirectUri)
     {
+        provider = provider.Snapshot();
         if (!_pendingFlows.TryRemove(state, out var pending))
         {
             return new CallbackResult(false, "State token not found or expired", null, null, null, null);
@@ -349,6 +359,7 @@ public class OidcService : IDisposable
     public async Task<(string AuthUrl, string State)> BeginUserStepUpAsync(
         OidcProvider provider, Guid userId, string redirectUri)
     {
+        provider = provider.Snapshot();
         var disc = await GetDiscoveryAsync(provider).ConfigureAwait(false);
 
         var codeVerifier = Base64Url(RandomNumberGenerator.GetBytes(32));
@@ -414,6 +425,7 @@ public class OidcService : IDisposable
         string redirectUri,
         string accessToken)
     {
+        provider = provider.Snapshot();
         var disc = await GetDiscoveryAsync(provider).ConfigureAwait(false);
         var codeVerifier = Base64Url(RandomNumberGenerator.GetBytes(32));
         var codeChallenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(codeVerifier)));
@@ -467,6 +479,7 @@ public class OidcService : IDisposable
         string redirectUri,
         OnboardingSessionProofStore proofStore)
     {
+        provider = provider.Snapshot();
         if (!_pendingOnboardingValidations.TryRemove(state, out var pending))
         {
             return new OnboardingValidationResult(false, "Validation state expired", null, null, null);
@@ -528,9 +541,7 @@ public class OidcService : IDisposable
 
         var data = await _store.GetUserDataAsync(pending.UserId).ConfigureAwait(false);
         if (!data.MustSetPassword
-            || !data.SsoLinks.Any(link =>
-                string.Equals(link.ProviderId, provider.Id, StringComparison.Ordinal)
-                && string.Equals(link.Subject, pending.Subject, StringComparison.Ordinal)))
+            || !data.SsoLinks.Any(link => LinkMatches(link, provider.Id, disc.Issuer, pending.Subject)))
         {
             return new OnboardingValidationResult(false, "Password onboarding is no longer pending", pending.UserId, null, pending.AccessToken);
         }
@@ -551,6 +562,7 @@ public class OidcService : IDisposable
     public async Task<StepUpResult> CompleteUserStepUpAsync(
         OidcProvider provider, string code, string state, string redirectUri)
     {
+        provider = provider.Snapshot();
         if (!_pendingUserStepUps.TryRemove(state, out var pending))
         {
             return new StepUpResult(false, "Step-up state token not found or expired", null);
@@ -607,26 +619,16 @@ public class OidcService : IDisposable
         // SsoLink for this provider whose Subject == the IdP-returned sub.
         // Without this, signing into Google as ANY account would step-up
         // ANY plugin user — the entire point of step-up is gone.
-        var userData = await _store.GetUserDataAsync(pending.UserId).ConfigureAwait(false);
-        var link = userData.SsoLinks.FirstOrDefault(l =>
-            string.Equals(l.ProviderId, provider.Id, StringComparison.Ordinal)
-            && string.Equals(l.Subject, claims.Subject, StringComparison.Ordinal));
-        if (link is null)
+        // Decided under the per-user lock, so a link removed or retired while
+        // this request was in flight is not honoured.
+        var linked = await CompleteStepUpLinkAsync(pending.UserId, provider.Id, disc.Issuer, claims.Subject).ConfigureAwait(false);
+        if (!linked)
         {
             _logger.LogWarning(
                 "[2FA] OIDC step-up subject mismatch: user {UserId} has no link to {ProviderId} subject {Subject}",
                 pending.UserId, provider.Id, claims.Subject);
             return new StepUpResult(false, "This IdP account is not linked to your Jellyfin user", null);
         }
-
-        // Update LastUsedAt for audit/UI display.
-        await _store.MutateAsync(pending.UserId, ud =>
-        {
-            var l = ud.SsoLinks.FirstOrDefault(x =>
-                string.Equals(x.ProviderId, provider.Id, StringComparison.Ordinal)
-                && string.Equals(x.Subject, claims.Subject, StringComparison.Ordinal));
-            if (l is not null) l.LastUsedAt = DateTime.UtcNow;
-        }).ConfigureAwait(false);
 
         return new StepUpResult(true, null, pending.UserId);
     }
@@ -647,6 +649,7 @@ public class OidcService : IDisposable
     public async Task<(string AuthUrl, string State)> BeginUserLinkAsync(
         OidcProvider provider, Guid userId, string redirectUri)
     {
+        provider = provider.Snapshot();
         var disc = await GetDiscoveryAsync(provider).ConfigureAwait(false);
 
         var codeVerifier = Base64Url(RandomNumberGenerator.GetBytes(32));
@@ -699,6 +702,7 @@ public class OidcService : IDisposable
     public async Task<StepUpResult> CompleteUserLinkAsync(
         OidcProvider provider, string code, string state, string redirectUri)
     {
+        provider = provider.Snapshot();
         if (!_pendingUserLinks.TryRemove(state, out var pending))
         {
             return new StepUpResult(false, "Link state token not found or expired", null);
@@ -752,8 +756,7 @@ public class OidcService : IDisposable
         // The IdP identity must not already belong to a DIFFERENT Jellyfin user.
         var allUsers = await _store.GetAllUsersAsync().ConfigureAwait(false);
         var ownedByOther = allUsers.Any(d => d.UserId != pending.UserId
-            && d.SsoLinks.Any(l => string.Equals(l.ProviderId, provider.Id, StringComparison.Ordinal)
-                && string.Equals(l.Subject, claims.Subject, StringComparison.Ordinal)));
+            && d.SsoLinks.Any(l => LinkMatches(l, provider.Id, disc.Issuer, claims.Subject)));
         if (ownedByOther)
         {
             _logger.LogWarning(
@@ -764,15 +767,15 @@ public class OidcService : IDisposable
 
         await _store.MutateAsync(pending.UserId, ud =>
         {
-            var existing = ud.SsoLinks.FirstOrDefault(l =>
-                string.Equals(l.ProviderId, provider.Id, StringComparison.Ordinal)
-                && string.Equals(l.Subject, claims.Subject, StringComparison.Ordinal));
+            var existing = ud.SsoLinks.FirstOrDefault(l => LinkMatches(l, provider.Id, disc.Issuer, claims.Subject));
             if (existing is null)
             {
                 ud.SsoLinks.Add(new SsoLink
                 {
+                    Id = OidcLinkRetirement.NewLinkId(),
                     ProviderId = provider.Id,
                     Subject = claims.Subject,
+                    Issuer = disc.Issuer,
                     Email = claims.Email,
                     LinkedAt = DateTime.UtcNow,
                     LastUsedAt = DateTime.UtcNow,
@@ -782,6 +785,7 @@ public class OidcService : IDisposable
             {
                 existing.Email = claims.Email;
                 existing.LastUsedAt = DateTime.UtcNow;
+                BackfillIssuer(existing, disc.Issuer);
             }
         }).ConfigureAwait(false);
 
@@ -801,6 +805,7 @@ public class OidcService : IDisposable
     public async Task<CallbackResult> ExchangeIdTokenAsync(
         OidcProvider provider, string idToken, string? accessToken)
     {
+        provider = provider.Snapshot();
         var disc = await GetDiscoveryAsync(provider).ConfigureAwait(false);
 
         ClaimsBundle claims;
@@ -951,6 +956,94 @@ public class OidcService : IDisposable
         return sb.ToString();
     }
 
+    /// <summary>What the email auto-fill does with an identity provider's
+    /// email claim.</summary>
+    internal enum EmailAutoFill
+    {
+        Off,
+        NoClaim,
+        Unverified,
+        AlreadySet,
+        Fill,
+    }
+
+    /// <summary>[v2.5.11] (#70) The plugin email is where email OTP codes
+    /// and password reset links go, so it is only filled from an address the
+    /// identity provider attests (see <see cref="IsSelectedEmailVerified"/>),
+    /// the same bar the email-match sign-in path applies. An unverified
+    /// address could belong to someone else. Never overwrites an address
+    /// already set. <paramref name="currentEmail"/> is only read once the
+    /// claim qualifies, so nothing touches the configuration while sync is
+    /// off or the claim is missing or unverified.</summary>
+    internal static EmailAutoFill DecideEmailAutoFill(
+        OidcProvider provider, string? claimEmail, bool emailVerified, Func<string?> currentEmail)
+    {
+        if (!provider.SyncEmailFromClaim) return EmailAutoFill.Off;
+        if (string.IsNullOrWhiteSpace(claimEmail)) return EmailAutoFill.NoClaim;
+        if (!emailVerified) return EmailAutoFill.Unverified;
+        if (!string.IsNullOrWhiteSpace(currentEmail())) return EmailAutoFill.AlreadySet;
+        return EmailAutoFill.Fill;
+    }
+
+    /// <summary>Write the address into the same configuration instance the
+    /// decision read, and only if that instance is still the live one and the
+    /// field is still empty. An admin save replaces the instance, so an
+    /// address it supplied meanwhile is never overwritten.</summary>
+    internal static bool TryFillEmail(
+        PluginConfiguration? checkedConfig, PluginConfiguration? liveConfig, string userKey, string email)
+    {
+        if (checkedConfig is null || !ReferenceEquals(checkedConfig, liveConfig)) return false;
+        if (!string.IsNullOrWhiteSpace(checkedConfig.GetUserEmail(userKey))) return false;
+        checkedConfig.SetUserEmail(userKey, email);
+        return true;
+    }
+
+    /// <summary>OIDC's <c>email_verified</c> attests the standard <c>email</c>
+    /// claim only. When the provider reads the address from a custom claim
+    /// (#70), that address counts as verified only if it is the same address
+    /// as the verified standard claim: the local part compared exactly, since
+    /// SMTP lets a server treat its case as significant (RFC 5321 §2.4), and
+    /// only the domain without regard to case.</summary>
+    internal static bool IsSelectedEmailVerified(string? selectedEmail, string? standardEmail, bool emailVerifiedFlag)
+        => emailVerifiedFlag
+            && !string.IsNullOrWhiteSpace(selectedEmail)
+            && SameMailbox(selectedEmail.Trim(), standardEmail?.Trim());
+
+    private static bool SameMailbox(string a, string? b)
+    {
+        if (b is null) return false;
+        var ia = a.LastIndexOf('@');
+        var ib = b.LastIndexOf('@');
+        if (ia <= 0 || ib <= 0) return string.Equals(a, b, StringComparison.Ordinal);
+        return string.Equals(a[..ia], b[..ib], StringComparison.Ordinal)
+            && string.Equals(a[(ia + 1)..], b[(ib + 1)..], StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The address to use once verification is known: the verified
+    /// standard claim exactly as the issuer attested it, otherwise the selected
+    /// claim (which then only serves display and is never filled).</summary>
+    private static string AttestedOrSelected(string selected, string? standard, bool verified)
+        => verified && standard is not null ? standard.Trim() : selected;
+
+    /// <summary>Read the address and its verification from an ID token's
+    /// claims, honoring the provider's configured email claim name.</summary>
+    internal static (string Email, bool Verified) ExtractEmailFromIdTokenClaims(
+        IEnumerable<System.Security.Claims.Claim> claims, string? emailClaimName)
+    {
+        var list = claims as IReadOnlyCollection<System.Security.Claims.Claim> ?? claims.ToList();
+        var name = string.IsNullOrWhiteSpace(emailClaimName) ? "email" : emailClaimName;
+        var standard = list.FirstOrDefault(c => c.Type == "email")?.Value;
+        var email = list.FirstOrDefault(c => c.Type == name)?.Value ?? standard ?? string.Empty;
+        // [v2.5.17] (#95, chrisbehectik) A JSON boolean `email_verified: true` in
+        // an id_token is surfaced by the JWT handler as the C# string "True"
+        // (capital T), NOT "true" — so compare case-insensitively.
+        var flag = string.Equals(
+            list.FirstOrDefault(c => c.Type == "email_verified")?.Value,
+            "true", StringComparison.OrdinalIgnoreCase);
+        var verified = IsSelectedEmailVerified(email, standard, flag);
+        return (AttestedOrSelected(email, standard, verified), verified);
+    }
+
     /// <summary>Shared pipeline that runs after an id_token has been verified:
     /// merge /userinfo claims, enforce IdP-MFA + group allowlist, resolve to a
     /// Jellyfin user, persist the SsoLink, and route auth via our provider so
@@ -1059,7 +1152,7 @@ public class OidcService : IDisposable
 
         // Resolve to a Jellyfin user: first by existing SsoLink (sub), then
         // by email-match against email-OTP config, then optionally auto-create.
-        var matchedUser = await ResolveUserAsync(provider, claims).ConfigureAwait(false);
+        var (matchedUser, resolvedViaLink, createdNow) = await ResolveUserAsync(provider, disc.Issuer, disc.SourceDiscoveryUrl, claims).ConfigureAwait(false);
         if (matchedUser is null)
         {
             return new CallbackResult(false,
@@ -1072,26 +1165,54 @@ public class OidcService : IDisposable
         // Persist / update the SsoLink so future sign-ins match by sub.
         var link = new SsoLink
         {
+            Id = OidcLinkRetirement.NewLinkId(),
             ProviderId = provider.Id,
             Subject = claims.Subject,
+            Issuer = disc.Issuer,
             Email = claims.Email,
             LinkedAt = DateTime.UtcNow,
             LastUsedAt = DateTime.UtcNow,
         };
+        // The user was chosen from a snapshot. Decide again under the per-user
+        // lock, so a link retired or removed (or a provider re-pointed) while
+        // this sign-in was in flight is not re-created.
+        var commit = LinkCommit.Refused;
         await _store.MutateAsync(matchedUser.Id, ud =>
         {
-            var existing = ud.SsoLinks.FirstOrDefault(l =>
-                l.ProviderId == provider.Id && l.Subject == claims.Subject);
-            if (existing is null)
+            commit = DecideSignInLinkCommit(
+                ud,
+                provider.Id,
+                disc.Issuer,
+                claims.Subject,
+                resolvedViaLink,
+                providerUnchanged: ProviderStillCurrent(provider.Id, disc.SourceDiscoveryUrl));
+            switch (commit)
             {
-                ud.SsoLinks.Add(link);
-            }
-            else
-            {
-                existing.Email = claims.Email;
-                existing.LastUsedAt = DateTime.UtcNow;
+                case LinkCommit.Update:
+                    var existing = ud.SsoLinks.First(l => LinkMatches(l, provider.Id, disc.Issuer, claims.Subject));
+                    existing.Email = claims.Email;
+                    existing.LastUsedAt = DateTime.UtcNow;
+                    BackfillIssuer(existing, disc.Issuer);
+                    break;
+                case LinkCommit.Add:
+                    ud.SsoLinks.Add(link);
+                    break;
             }
         }).ConfigureAwait(false);
+        if (commit == LinkCommit.Refused)
+        {
+            _logger.LogWarning(
+                "[2FA] OIDC sign-in for {User} via {Provider} refused: its link or the provider changed during the sign-in",
+                matchedUser.Username, provider.Id);
+            if (createdNow)
+            {
+                await RemoveUnlinkedNewUserAsync(matchedUser).ConfigureAwait(false);
+            }
+
+            return new CallbackResult(false,
+                "Your account link changed during sign-in. Try again, or link this account from Setup.",
+                null, null, null, null);
+        }
 
         // [v2.5.11] (#70, ZEROX7) Fill the user's plugin email (used for email
         // OTP and shown in the admin Users tab) from the IdP email claim when
@@ -1099,37 +1220,44 @@ public class OidcService : IDisposable
         // Best-effort: a failure must never block a sign-in.
         // [v2.5.12] (#80, ZEROX7): explain WHY the auto-fill no-ops, so "email
         // claim didn't work" is diagnosable from the log instead of being silent.
-        if (!provider.SyncEmailFromClaim)
+        try
         {
-            _logger.LogDebug("[2FA] OIDC email auto-fill OFF for provider {Provider} (enable 'sync email from claim')", provider.Id);
-        }
-        else if (string.IsNullOrWhiteSpace(claims.Email))
-        {
-            _logger.LogInformation(
-                "[2FA] OIDC email auto-fill: no email in claims for {User} — IdP sent nothing under claim '{Claim}' (or /userinfo). Check the 'email' scope is requested and the claim name matches.",
-                matchedUser.Username, string.IsNullOrWhiteSpace(provider.EmailClaim) ? "email" : provider.EmailClaim);
-        }
-        else
-        {
-            try
+            var emailUserKey = matchedUser.Id.ToString("N");
+            PluginConfiguration? checkedCfg = null;
+            switch (DecideEmailAutoFill(provider, claims.Email, claims.EmailVerified,
+                () => (checkedCfg = Plugin.Instance?.Configuration)?.GetUserEmail(emailUserKey)))
             {
-                var cfg = Plugin.Instance?.Configuration;
-                var userKey = matchedUser.Id.ToString("N");
-                if (cfg is not null && string.IsNullOrWhiteSpace(cfg.GetUserEmail(userKey)))
-                {
-                    cfg.SetUserEmail(userKey, claims.Email);
+                case EmailAutoFill.Off:
+                    _logger.LogDebug("[2FA] OIDC email auto-fill OFF for provider {Provider} (enable 'sync email from claim')", provider.Id);
+                    break;
+                case EmailAutoFill.NoClaim:
+                    _logger.LogInformation(
+                        "[2FA] OIDC email auto-fill: no email in claims for {User} — IdP sent nothing under claim '{Claim}' (or /userinfo). Check the 'email' scope is requested and the claim name matches.",
+                        matchedUser.Username, string.IsNullOrWhiteSpace(provider.EmailClaim) ? "email" : provider.EmailClaim);
+                    break;
+                case EmailAutoFill.Unverified:
+                    _logger.LogInformation(
+                        "[2FA] OIDC email auto-fill skipped for {User}: the identity provider did not attest the address (email_verified must be true, and a custom email claim must match the verified 'email' claim). Enter the user's email by hand, or have the provider verify it.",
+                        matchedUser.Username);
+                    break;
+                case EmailAutoFill.AlreadySet:
+                    _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User} — a plugin email is already set (never overwrites a manual address)", matchedUser.Username);
+                    break;
+                case EmailAutoFill.Fill:
+                    if (!TryFillEmail(checkedCfg, Plugin.Instance?.Configuration, emailUserKey, claims.Email))
+                    {
+                        _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User}: the configuration changed during sign-in", matchedUser.Username);
+                        break;
+                    }
+
                     Plugin.Instance!.SaveConfiguration();
                     _logger.LogInformation("[2FA] OIDC filled email for {User} from IdP claim '{Claim}'", matchedUser.Username, provider.EmailClaim);
-                }
-                else
-                {
-                    _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User} — a plugin email is already set (never overwrites a manual address)", matchedUser.Username);
-                }
+                    break;
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "[2FA] OIDC email auto-fill failed for {User}", matchedUser.Username);
-            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[2FA] OIDC email auto-fill failed for {User}", matchedUser.Username);
         }
 
         // [v2.5.13] (#96, raffaeletani) Grant Jellyfin admin from IdP admin-group
@@ -1559,16 +1687,41 @@ public class OidcService : IDisposable
     /// <summary>Try to find a Jellyfin user matching the IdP claims. Order:
     /// (1) existing SsoLink, (2) email match against UserEmails config,
     /// (3) auto-create if provider allows.</summary>
-    private async Task<Jellyfin.Database.Implementations.Entities.User?> ResolveUserAsync(OidcProvider provider, ClaimsBundle claims)
+    /// <summary>Resolve the identity to a Jellyfin user. <c>ViaLink</c> is
+    /// true when an existing active link matched, so the caller can require
+    /// that link to still be active when it commits.</summary>
+    private async Task<(Jellyfin.Database.Implementations.Entities.User? User, bool ViaLink, bool Created)> ResolveUserAsync(OidcProvider provider, string issuer, string sourceDiscoveryUrl, ClaimsBundle claims)
     {
-        // 1. Existing link by sub
+        var viaLink = false;
+        var created = false;
+        var user = await ResolveUserCoreAsync(provider, issuer, sourceDiscoveryUrl, claims, () => viaLink = true, () => created = true).ConfigureAwait(false);
+        return (user, viaLink && user is not null, created && user is not null);
+    }
+
+    /// <summary>Whether the provider a sign-in started with is still the live,
+    /// enabled one, pointing at the discovery document the sign-in read.</summary>
+    private bool ProviderStillCurrent(string providerId, string sourceDiscoveryUrl)
+    {
+        var current = CurrentProviderLookup(providerId);
+        return current is not null
+            && current.Enabled
+            && SameDiscoveryUrl(current.DiscoveryUrl, sourceDiscoveryUrl);
+    }
+
+    private async Task<Jellyfin.Database.Implementations.Entities.User?> ResolveUserCoreAsync(OidcProvider provider, string issuer, string sourceDiscoveryUrl, ClaimsBundle claims, Action markViaLink, Action markCreated)
+    {
+        // 1. Existing link by issuer + sub
         var allUsers = await _store.GetAllUsersAsync().ConfigureAwait(false);
         foreach (var data in allUsers)
         {
-            if (data.SsoLinks.Any(l => l.ProviderId == provider.Id && l.Subject == claims.Subject))
+            if (data.SsoLinks.Any(l => LinkMatches(l, provider.Id, issuer, claims.Subject)))
             {
                 var u = _userManager.GetUserById(data.UserId);
-                if (u is not null) return u;
+                if (u is not null)
+                {
+                    markViaLink();
+                    return u;
+                }
             }
         }
 
@@ -1612,7 +1765,7 @@ public class OidcService : IDisposable
                 {
                     var u = liveMatches[0];
                     var linkedData = allUsers.FirstOrDefault(d => d.UserId == u.Id);
-                    if (HasConflictingProviderLink(linkedData, provider.Id, claims.Subject))
+                    if (HasConflictingProviderLink(linkedData, provider.Id, issuer, claims.Subject))
                     {
                         _logger.LogWarning(
                             "[2FA] OIDC email-match refused: Jellyfin user '{User}' is already linked to a different {Provider} subject. Possible takeover attempt.",
@@ -1666,6 +1819,7 @@ public class OidcService : IDisposable
                 var conflicting = HasConflictingProviderLink(
                     existingData,
                     provider.Id,
+                    issuer,
                     claims.Subject);
                 if (conflicting)
                 {
@@ -1699,6 +1853,14 @@ public class OidcService : IDisposable
         // 3. Auto-create
         if (provider.AutoCreateUsers && !string.IsNullOrEmpty(claims.Username))
         {
+            // Don't provision for a provider that was edited, disabled or
+            // removed while this sign-in was in flight.
+            if (!ProviderStillCurrent(provider.Id, sourceDiscoveryUrl))
+            {
+                _logger.LogWarning("[2FA] OIDC auto-create skipped: provider {Provider} changed during the sign-in", provider.Id);
+                return null;
+            }
+
             try
             {
                 var u = await _userManager.CreateUserAsync(claims.Username).ConfigureAwait(false);
@@ -1772,6 +1934,7 @@ public class OidcService : IDisposable
 
                 _logger.LogInformation("[2FA] Auto-created Jellyfin user '{Username}' from OIDC provider {Provider} (password hardened)",
                     claims.Username, provider.Id);
+                markCreated();
                 return u;
             }
             catch (Exception ex)
@@ -1792,13 +1955,117 @@ public class OidcService : IDisposable
     internal static bool AllowsExistingUsernameLink(OidcProvider provider)
         => provider.AutoCreateUsers || provider.LinkExistingUsersByUsername;
 
+    /// <summary>A user already linked to this provider under any identity other
+    /// than this issuer + subject must not be claimed by it through the email or
+    /// username fallbacks.</summary>
     internal static bool HasConflictingProviderLink(
         UserTwoFactorData? data,
         string providerId,
+        string issuer,
         string subject)
         => data?.SsoLinks.Any(link =>
             string.Equals(link.ProviderId, providerId, StringComparison.Ordinal)
-            && !string.Equals(link.Subject, subject, StringComparison.Ordinal)) == true;
+            && !LinkMatches(link, providerId, issuer, subject)) == true;
+
+    /// <summary>
+    /// Whether a stored link belongs to the identity a verified id_token
+    /// names. A <c>sub</c> is only unique within its issuer, and the provider
+    /// id is an editable slug, so the issuer has to agree as well. Links stored
+    /// before the issuer was recorded have none; they are accepted so existing
+    /// users keep signing in, and the caller records the issuer on that match.
+    /// A retired link (<see cref="SsoLink.IsRetired"/>) never matches.
+    /// </summary>
+    internal static bool LinkMatches(SsoLink link, string providerId, string issuer, string subject)
+        => !link.IsRetired
+            && string.Equals(link.ProviderId, providerId, StringComparison.Ordinal)
+            && string.Equals(link.Subject, subject, StringComparison.Ordinal)
+            && (string.IsNullOrEmpty(link.Issuer)
+                || string.Equals(link.Issuer, issuer, StringComparison.Ordinal));
+
+    /// <summary>Records the issuer on a link that predates the field, the first
+    /// time it matches a verified token.</summary>
+    internal static void BackfillIssuer(SsoLink link, string issuer)
+    {
+        if (string.IsNullOrEmpty(link.Issuer)) link.Issuer = issuer;
+    }
+
+    /// <summary>The provider as currently configured. A seam for tests, which
+    /// must not depend on the process-wide <see cref="Plugin.Instance"/>.</summary>
+    internal Func<string, OidcProvider?> CurrentProviderLookup { get; set; } =
+        id => Plugin.Instance?.Configuration.OidcProviders.FirstOrDefault(p => p.Id == id);
+
+    /// <summary>Network seams for the metadata fetches; tests replace them.</summary>
+    internal Func<string, Task<JsonElement>> DiscoveryFetcher { get; set; } =
+        url => _http.GetFromJsonAsync<JsonElement>(url);
+
+    internal Func<string, Task<string>> JwksFetcher { get; set; } =
+        url => _http.GetStringAsync(url);
+
+    internal Func<string, bool, string?, Task> OutboundCheck { get; set; }
+
+    /// <summary>Test hook: the discovery document as the sign-in path reads it.</summary>
+    internal async Task<(string Issuer, string SourceDiscoveryUrl)> GetDiscoveryForTestAsync(OidcProvider provider)
+    {
+        var d = await GetDiscoveryAsync(provider).ConfigureAwait(false);
+        return (d.Issuer, d.SourceDiscoveryUrl);
+    }
+
+    internal enum LinkCommit
+    {
+        Refused,
+        Update,
+        Add,
+    }
+
+    /// <summary>What a sign-in may write, decided against the user's current
+    /// data rather than the snapshot the user was resolved from. An active
+    /// matching link is updated. A user resolved through a link that is no
+    /// longer active, a user who now holds another link to this provider
+    /// (a retired one included), or a provider re-pointed meanwhile is
+    /// refused. Otherwise a fallback match adds the link.</summary>
+    internal static LinkCommit DecideSignInLinkCommit(
+        UserTwoFactorData data, string providerId, string issuer, string subject, bool resolvedViaLink, bool providerUnchanged)
+    {
+        if (!providerUnchanged) return LinkCommit.Refused;
+        if (data.SsoLinks.Any(l => LinkMatches(l, providerId, issuer, subject))) return LinkCommit.Update;
+        if (resolvedViaLink) return LinkCommit.Refused;
+        return HasConflictingProviderLink(data, providerId, issuer, subject) ? LinkCommit.Refused : LinkCommit.Add;
+    }
+
+    /// <summary>Whether the user still holds an active link to this identity
+    /// when the step-up completes; records its use if so. Runs as one
+    /// read-modify-write under the store's per-user lock.</summary>
+    internal async Task<bool> CompleteStepUpLinkAsync(Guid userId, string providerId, string issuer, string subject)
+    {
+        var found = false;
+        await _store.MutateAsync(userId, ud =>
+        {
+            var l = ud.SsoLinks.FirstOrDefault(x => LinkMatches(x, providerId, issuer, subject));
+            if (l is null) return;
+            found = true;
+            l.LastUsedAt = DateTime.UtcNow;
+            BackfillIssuer(l, issuer);
+        }).ConfigureAwait(false);
+        return found;
+    }
+
+    /// <summary>Undo an account this sign-in auto-created when the sign-in
+    /// cannot link it. Without a link the account is unreachable (its password
+    /// is random), and leaving it would make the next attempt fail on a taken
+    /// username. Best effort: a failure is logged for the admin.</summary>
+    private async Task RemoveUnlinkedNewUserAsync(Jellyfin.Database.Implementations.Entities.User user)
+    {
+        try
+        {
+            await _userManager.DeleteUserAsync(user.Id).ConfigureAwait(false);
+            await _store.DeleteUserDataAsync(user.Id).ConfigureAwait(false);
+            _logger.LogWarning("[2FA] Removed auto-created user '{User}': its sign-in was refused before it could be linked", user.Username);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[2FA] Could not remove auto-created user '{User}' after a refused sign-in; delete it manually", user.Username);
+        }
+    }
 
     /// <summary>Set a 256-bit random password on a freshly-created OIDC user
     /// so the account is never in the "no stored hash" state that Jellyfin's
@@ -2146,19 +2413,23 @@ public class OidcService : IDisposable
         }
 
         var sub = jwt.Subject;
+        if (string.IsNullOrEmpty(sub))
+        {
+            throw new SecurityTokenException("id_token has no subject");
+        }
+
+        // Retired links are marked by this prefix on the stored subject. It is
+        // not ASCII, and a conforming sub is, but refuse it anyway so a live
+        // identity can never carry it.
+        if (sub.StartsWith(SsoLink.RetiredSubjectPrefix, StringComparison.Ordinal))
+        {
+            throw new SecurityTokenException("Unsupported subject");
+        }
+
         // [v2.5.11] (#70) honor the provider's configured email claim name,
         // falling back to the standard OIDC `email` claim.
         var emailClaimName = string.IsNullOrWhiteSpace(provider.EmailClaim) ? "email" : provider.EmailClaim;
-        var email = jwt.Claims.FirstOrDefault(c => c.Type == emailClaimName)?.Value
-            ?? jwt.Claims.FirstOrDefault(c => c.Type == "email")?.Value ?? string.Empty;
-        // [v2.5.17] (#95, chrisbehectik) A JSON boolean `email_verified: true` in
-        // an id_token is surfaced by the JWT handler as the C# string "True"
-        // (capital T), NOT "true" — so the old exact "== true" check read Google
-        // (and others) as UNVERIFIED, skipping the whole email-match step and
-        // producing "no email account match". Compare case-insensitively.
-        var emailVerified = string.Equals(
-            jwt.Claims.FirstOrDefault(c => c.Type == "email_verified")?.Value,
-            "true", StringComparison.OrdinalIgnoreCase);
+        var (email, emailVerified) = ExtractEmailFromIdTokenClaims(jwt.Claims, emailClaimName);
         var username = jwt.Claims.FirstOrDefault(c => c.Type == provider.UsernameClaim)?.Value
             ?? jwt.Claims.FirstOrDefault(c => c.Type == "preferred_username")?.Value
             ?? (email.Contains('@') ? email.Split('@')[0] : email);
@@ -2322,24 +2593,23 @@ public class OidcService : IDisposable
         // [v2.5.11] (#70) honor the configured email claim name, falling back
         // to the standard OIDC `email` claim.
         var emailKey = string.IsNullOrWhiteSpace(emailClaimName) ? "email" : emailClaimName;
-        string email = string.Empty;
-        if (json.TryGetProperty(emailKey, out var em) && em.ValueKind == JsonValueKind.String)
-        {
-            email = em.GetString() ?? string.Empty;
-        }
-        else if (json.TryGetProperty("email", out var em2) && em2.ValueKind == JsonValueKind.String)
-        {
-            email = em2.GetString() ?? string.Empty;
-        }
+        string? standardEmail = json.TryGetProperty("email", out var em2) && em2.ValueKind == JsonValueKind.String
+            ? em2.GetString()
+            : null;
+        string email = json.TryGetProperty(emailKey, out var em) && em.ValueKind == JsonValueKind.String
+            ? em.GetString() ?? string.Empty
+            : standardEmail ?? string.Empty;
 
         // email_verified can be bool true, bool false, or the strings "true"/"false".
-        var emailVerified = false;
+        var emailVerifiedFlag = false;
         if (json.TryGetProperty("email_verified", out var ev))
         {
-            emailVerified = ev.ValueKind == JsonValueKind.True
+            emailVerifiedFlag = ev.ValueKind == JsonValueKind.True
                 || (ev.ValueKind == JsonValueKind.String
                     && string.Equals(ev.GetString(), "true", StringComparison.OrdinalIgnoreCase));
         }
+        var emailVerified = IsSelectedEmailVerified(email, standardEmail, emailVerifiedFlag);
+        email = AttestedOrSelected(email, standardEmail, emailVerified);
 
         // preferred_username is the standard OIDC claim; fall back to "name"
         // if absent. The provider's UsernameClaim setting (handled in
@@ -2369,7 +2639,14 @@ public class OidcService : IDisposable
 
     private async Task<Discovery> GetDiscoveryAsync(OidcProvider provider)
     {
-        if (_discoveryCache.TryGetValue(provider.Id, out var cached)
+        // The editor updates the provider object in place. Read everything the
+        // fetch depends on once, so a document fetched across an edit is
+        // stored under the URL it was fetched from, never the new one.
+        var cacheKey = MetadataCacheKey(provider);
+        var configuredDiscoveryUrl = provider.DiscoveryUrl;
+        var allowPrivate = provider.AllowPrivateNetworks;
+        var allowedCidrs = provider.AdditionalAllowedCidrs;
+        if (_discoveryCache.TryGetValue(cacheKey, out var cached)
             && (DateTime.UtcNow - cached.CachedAt) < _discoveryTtl)
         {
             return cached;
@@ -2380,10 +2657,10 @@ public class OidcService : IDisposable
         // DiscoveryUrl at http://169.254.169.254/latest/meta-data (AWS IMDS)
         // or http://10.0.0.1:8080/internal-api or file:// and exfiltrate
         // those targets via the Discovery response shape.
-        await EnsureSafeOutboundAsync(provider.DiscoveryUrl, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
+        await OutboundCheck(configuredDiscoveryUrl, allowPrivate, allowedCidrs).ConfigureAwait(false);
 
-        var discoveryUrl = provider.DiscoveryUrl;
-        var resp = await _http.GetFromJsonAsync<JsonElement>(discoveryUrl).ConfigureAwait(false);
+        var discoveryUrl = configuredDiscoveryUrl;
+        var resp = await DiscoveryFetcher(discoveryUrl).ConfigureAwait(false);
 
         // [#120] Admins commonly paste the issuer / realm root (e.g. Keycloak
         // ".../realms/master") instead of the discovery document. That returns
@@ -2394,10 +2671,10 @@ public class OidcService : IDisposable
         if (NeedsStandardDiscoveryRetry(resp, discoveryUrl))
         {
             var normalized = BuildStandardDiscoveryUrl(discoveryUrl);
-            await EnsureSafeOutboundAsync(normalized, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
+            await OutboundCheck(normalized, allowPrivate, allowedCidrs).ConfigureAwait(false);
             try
             {
-                var retry = await _http.GetFromJsonAsync<JsonElement>(normalized).ConfigureAwait(false);
+                var retry = await DiscoveryFetcher(normalized).ConfigureAwait(false);
                 if (retry.ValueKind == JsonValueKind.Object && retry.TryGetProperty("authorization_endpoint", out _))
                 {
                     _logger.LogInformation(
@@ -2426,22 +2703,24 @@ public class OidcService : IDisposable
             // [#134] Optional, exactly like userinfo_endpoint above: an OP that
             // omits it simply cannot do RP-initiated logout, which is not an
             // error and must not fail discovery for every other flow.
-            resp.TryGetProperty("end_session_endpoint", out var es) ? es.GetString() ?? "" : "");
+            resp.TryGetProperty("end_session_endpoint", out var es) ? es.GetString() ?? "" : "",
+            configuredDiscoveryUrl,
+            cacheKey);
 
         // Also validate the IdP-supplied endpoint URLs from the discovery
         // response. The DiscoveryUrl could be a perfectly fine public IdP
         // (e.g. accounts.google.com/.well-known/openid-configuration) but
         // a malicious or compromised IdP could still return jwks_uri /
         // token_endpoint pointing at private IPs to pivot SSRF.
-        await EnsureSafeOutboundAsync(disc.AuthorizationEndpoint, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
-        await EnsureSafeOutboundAsync(disc.TokenEndpoint, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
-        await EnsureSafeOutboundAsync(disc.JwksUri, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
+        await OutboundCheck(disc.AuthorizationEndpoint, allowPrivate, allowedCidrs).ConfigureAwait(false);
+        await OutboundCheck(disc.TokenEndpoint, allowPrivate, allowedCidrs).ConfigureAwait(false);
+        await OutboundCheck(disc.JwksUri, allowPrivate, allowedCidrs).ConfigureAwait(false);
         if (!string.IsNullOrEmpty(disc.UserInfoEndpoint))
         {
-            await EnsureSafeOutboundAsync(disc.UserInfoEndpoint, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
+            await OutboundCheck(disc.UserInfoEndpoint, allowPrivate, allowedCidrs).ConfigureAwait(false);
         }
 
-        _discoveryCache[provider.Id] = disc;
+        _discoveryCache[cacheKey] = disc;
         return disc;
     }
 
@@ -2452,6 +2731,33 @@ public class OidcService : IDisposable
 
     internal static string BuildStandardDiscoveryUrl(string discoveryUrl)
         => discoveryUrl.TrimEnd('/') + "/.well-known/openid-configuration";
+
+    /// <summary>
+    /// Whether two configured discovery URLs name the same resource.
+    /// <see cref="GetDiscoveryAsync"/> reads the configured URL itself first
+    /// and only falls back to the well-known suffix when that read fails, so
+    /// a root URL and its suffixed form can return different documents and
+    /// count as different here. Only surrounding whitespace and the case of
+    /// the scheme and host, which never change the resource, are ignored.
+    /// </summary>
+    internal static bool SameDiscoveryUrl(string? a, string? b)
+        => string.Equals(CanonicalDiscoveryUrl(a), CanonicalDiscoveryUrl(b), StringComparison.Ordinal);
+
+    /// <summary>Lower-cases <c>scheme://authority</c> as written, up to the
+    /// first <c>/</c>, <c>?</c> or <c>#</c>, and keeps the rest verbatim. The
+    /// boundary comes from the input itself, never from a parsed and
+    /// normalized authority, and matches canonicalDiscoveryUrl in
+    /// admin-script.js.</summary>
+    internal static string CanonicalDiscoveryUrl(string? discoveryUrl)
+    {
+        var value = (discoveryUrl ?? string.Empty).Trim();
+        var m = DiscoveryAuthority.Match(value);
+        return m.Success ? m.Groups[1].Value.ToLowerInvariant() + value[m.Groups[1].Length..] : value;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex DiscoveryAuthority = new(
+        "^([A-Za-z][A-Za-z0-9+.-]*://[^/?#]*)",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     internal static string RequireDiscoveryEndpoint(
         JsonElement document,
@@ -2730,7 +3036,12 @@ public class OidcService : IDisposable
         // issued a token signed with a kid we don't know, force a refresh
         // — without this, post-rotation tokens fail validation forever
         // until a manual InvalidateCache call or process restart.
-        if (_jwksCache.TryGetValue(provider.Id, out var cached)
+        // Keys belong to the discovery document they were fetched for, not to
+        // whatever the provider points at by the time the fetch returns.
+        var cacheKey = string.IsNullOrEmpty(disc.CacheKey) ? MetadataCacheKey(provider) : disc.CacheKey;
+        var allowPrivate = provider.AllowPrivateNetworks;
+        var allowedCidrs = provider.AdditionalAllowedCidrs;
+        if (_jwksCache.TryGetValue(cacheKey, out var cached)
             && (DateTime.UtcNow - cached.FetchedAt) < _jwksTtl
             && (requiredKid is null || HasKid(cached.Keys, requiredKid)))
         {
@@ -2739,10 +3050,10 @@ public class OidcService : IDisposable
         // SECURITY [v2.5.5] (Finding 3): re-validate even though Discovery
         // also validated — DNS could have changed between cache populate
         // and now, and the cache TTL on Discovery (1h) is independent.
-        await EnsureSafeOutboundAsync(disc.JwksUri, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
-        var json = await _http.GetStringAsync(disc.JwksUri).ConfigureAwait(false);
+        await OutboundCheck(disc.JwksUri, allowPrivate, allowedCidrs).ConfigureAwait(false);
+        var json = await JwksFetcher(disc.JwksUri).ConfigureAwait(false);
         var jwks = new JsonWebKeySet(json);
-        _jwksCache[provider.Id] = new JwksCacheEntry(jwks, DateTime.UtcNow);
+        _jwksCache[cacheKey] = new JwksCacheEntry(jwks, DateTime.UtcNow);
         return jwks;
     }
 
@@ -2755,10 +3066,41 @@ public class OidcService : IDisposable
         return false;
     }
 
+    /// <summary>Discovery and signing keys are cached per slug AND discovery
+    /// URL, so a provider re-pointed by any path (editor, import, generic
+    /// settings save) never reuses the previous IdP's metadata.</summary>
+    internal static string MetadataCacheKey(OidcProvider provider)
+        => provider.Id + "\n" + (provider.DiscoveryUrl ?? string.Empty).Trim();
+
     public void InvalidateCache(string providerId)
     {
-        _discoveryCache.TryRemove(providerId, out _);
-        _jwksCache.TryRemove(providerId, out _);
+        var prefix = providerId + "\n";
+        foreach (var key in _discoveryCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+        {
+            _discoveryCache.TryRemove(key, out _);
+        }
+
+        foreach (var key in _jwksCache.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+        {
+            _jwksCache.TryRemove(key, out _);
+        }
+    }
+
+    /// <summary>Test hook: preload a provider's discovery document and signing
+    /// keys so a test can verify a locally signed id_token without any network
+    /// access. Endpoints point at a reserved name and are never contacted.</summary>
+    internal void SeedProviderMetadataForTest(OidcProvider provider, string issuer, JsonWebKeySet keys)
+    {
+        _discoveryCache[MetadataCacheKey(provider)] = new Discovery(
+            "https://idp.invalid/authorize",
+            "https://idp.invalid/token",
+            string.Empty,
+            "https://idp.invalid/jwks",
+            issuer,
+            DateTime.UtcNow,
+            SourceDiscoveryUrl: provider.DiscoveryUrl,
+            CacheKey: MetadataCacheKey(provider));
+        _jwksCache[MetadataCacheKey(provider)] = new JwksCacheEntry(keys, DateTime.UtcNow);
     }
 
     private void SweepPending()
