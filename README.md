@@ -101,6 +101,7 @@ visible trust signals is treated as a high-priority bug.
 - [SSO / OIDC sign-in (v2.0)](#-sso--oidc-sign-in-v20)
 - [Sign-in through a trusted proxy (#298)](#-sign-in-through-a-trusted-proxy-298)
 - [Brute-force IP banning (v2.0)](#-brute-force-ip-banning-v20)
+- [GeoIP databases (#351)](#-geoip-databases-351)
 - [Impossible-travel detection (v2.0)](#-impossible-travel-detection-v20)
 - [Per-user IP allowlist (v2.0)](#-per-user-ip-allowlist-v20)
 - [Step-up authentication (v2.5)](#-step-up-authentication-v25)
@@ -111,6 +112,7 @@ visible trust signals is treated as a high-priority bug.
 - [Hardened self-service factor changes (v2.5.6)](#-hardened-self-service-factor-changes-v256)
 - [OIDC step-up factor for users (v2.5.7)](#-oidc-step-up-factor-for-users-v257)
 - [Hide built-in 2FA / Passkey login buttons (v2.5.7)](#-hide-built-in-2fa--passkey-login-buttons-v257)
+- [Custom CSS on the plugin's pages (#348)](#-custom-css-on-the-plugins-pages-348)
 - [OIDC private / VPN / LAN endpoints (v2.5.7)](#-oidc-private--vpn--lan-endpoints-v257)
 - [Verified-token persistence (v2.5.7)](#-verified-token-persistence-v257)
 - [SMTP setup (email OTP)](#-smtp-setup-email-otp)
@@ -173,14 +175,14 @@ Organized by capability. Per-version history lives in the [Changelog](#-changelo
 - Per-IP rate limiting on verify (10/min) and email send (5/5min); per-challenge attempt limit (5 before the challenge is burned).
 - Per-user lockout after 5 failed attempts (15-minute cool-down, configurable).
 - LAN bypass (configurable CIDR ranges), and a force-2FA-for-all-users mode.
-- **Disable password sign-in** — OIDC / Quick-Connect-only mode with independently toggleable admin / LAN / exempt-CIDR escape hatches, plus an opt-in setting that lets app passwords (never the account password) through for native apps.
+- **Disable password sign-in**: OIDC / Quick-Connect-only mode with independently toggleable admin / LAN / exempt-CIDR escape hatches, plus an opt-in setting that lets app passwords (never the account password) through for native apps. After a server challenge, a browser with a single saved server can reach Jellyfin's own sign-in page if the active client matches that saved session, password sign-in is disabled for its address, and the portal verifies the marker and cleanup. With several saved servers, a local pending block, a failed check or a timeout, the portal keeps its password form. The form is also available directly at `/TwoFactorAuth/Login` and through the 2FA button on Jellyfin's login page. The challenge response contains no session identity. If both the only saved session and the active client switch before that response arrives, recovery can clear the newer local session. The server still enforces 2FA and grants no access through this cleanup.
 
 A completed password change through the plugin's reset link, Jellyfin's Forgot Password PIN, an administrator setting or resetting a password, or a user changing their password clears the plugin's temporary failed-attempt count and lockout. Requesting a reset, opening a link, or submitting an invalid or expired token does not. The plugin leaves second factors, trusted devices, IP bans, the token blocklist, and Jellyfin's own failed-attempt count and disabled-account status unchanged.
 
 ### Brute-force & anomaly protection
 - **Brute-force IP banning** — auto-bans source IPs that exceed N failed sign-ins in M minutes, persisted across restarts, with an admin list/unban UI.
-- **Impossible-travel detection** — flags consecutive sign-ins that exceed commercial-jet cruise speed, using MaxMind GeoLite2-City for geolocation.
-- **Suspicious-login alerts**: a notification the first time a user signs in from a network (ASN) and country pair the plugin has not seen for them, using a MaxMind GeoLite2-ASN database, a GeoLite2-Country database, or both. Its **Enable** box in **Settings → Suspicious-login detection** turns it off and keeps the database paths (#258). Impossible-travel alerts go out as the same notification ("Sign-in from a new location", webhook event `suspicious_login`), so they keep arriving while impossible-travel detection is on.
+- **Impossible-travel detection**: flags consecutive sign-ins that exceed commercial-jet cruise speed. It needs a City database, either DB-IP City Lite, downloaded and kept current by the plugin, or a MaxMind GeoLite2-City file you provide (#351).
+- **Suspicious-login alerts**: a notification the first time a user signs in from a network (ASN) and country pair the plugin has not seen for them, using an ASN database, a Country database, or both: DB-IP Lite, downloaded and kept current by the plugin, or MaxMind GeoLite2 files you provide (#351). Its **Enable** box in **Settings → Suspicious-login detection** turns it off and keeps the database paths (#258). Impossible-travel alerts go out as the same notification ("Sign-in from a new location", webhook event `suspicious_login`), so they keep arriving while impossible-travel detection is on.
 - **Per-user IP allowlist** — pin high-value accounts (e.g. admin) to specific CIDRs so sign-in is refused from everywhere else.
 
 ### Step-up authentication
@@ -211,12 +213,13 @@ A completed password change through the plugin's reset link, Jellyfin's Forgot P
 - **12-factor security score** with an auth-activity overview chart (1w / 1m / 1y range, hover tooltips, server-side bucket backfill).
 - **Audit log** of every 2FA-related event — paginated, filterable, sortable, hash-chained, and rebuildable after disk corruption (1000 entries default, 90-day prune).
 - **Encrypted configuration exports** — passphrase-protected (AES-256-GCM, PBKDF2-SHA256 600k) envelopes for back-up and migration.
-- **Self-diagnostics** — keys, auth-provider wiring, inject middleware, audit-chain integrity, and a GeoIP check that retries, falls back to an in-memory open, and reports per-database *why* a database failed to load instead of a blank "Fail".
+- **Self-diagnostics**: keys, auth-provider wiring, inject middleware, audit-chain integrity, and a GeoIP check that retries, falls back to an in-memory open, and reports per-database *why* a database failed to load instead of a blank "Fail"; with automatic GeoIP updates on, one more row gives the release of each database on disk and how the last download went (#351).
 
 ### UI & internationalization
 - Polished login page with lockout countdown and low-recovery-code warning; a unified Setup page (TOTP, recovery codes, email backup, pending device approvals, paired devices, app passwords, trusted browsers, active sessions).
 - Admin dashboard with users, devices, sortable audit log, and settings with a Test SMTP button; injected "Sign in with 2FA" button and a "Two-Factor Auth" navigation entry (desktop/mobile sidebar, and on Jellyfin 12's layout the avatar menu below Profile and the preferences list).
 - **8 languages** (English, German, Spanish, French, Italian, Japanese, Portuguese, Chinese) at full key parity, following Jellyfin's own display language automatically and served on cache-immune paths.
+- **Your server's look on the plugin's own pages** (#348): an opt-in setting adds the custom CSS from Dashboard → Branding to the plugin's six standalone pages (sign-in, challenge, Setup and the rest), which also carry `body.tfa-page` classes for themes to target ([details](#-custom-css-on-the-plugins-pages-348)).
 
 ### Notifications
 - Push notifications for login events via **ntfy**, **Gotify**, **Telegram** (a bot token and a chat ID), generic **webhooks** (HMAC-signed, with custom headers), or **email** to the admin alert addresses over the SMTP settings, with authentication for each channel (#259).
@@ -660,17 +663,37 @@ Bans persist across restarts via `<config>/plugins/configurations/TwoFactorAuth/
 
 ---
 
+## 🌍 GeoIP databases (#351)
+
+Suspicious-login alerts and impossible-travel detection look sign-in addresses up in IP databases in MaxMind DB format (`.mmdb`). The plugin bundles none. **Settings → GeoIP databases** offers two ways to get them.
+
+**Automatic updates (DB-IP Lite, no account).** Tick **"Download and update the databases automatically"** (default off). The plugin then downloads DB-IP's free Lite databases into its data folder, `plugins/configurations/TwoFactorAuth/geoip`, next to its other files, where a plugin update leaves them alone:
+
+- Only what the detectors you have on read: ASN and Country for suspicious-login alerts (about 18 MB), City for impossible travel (about 127 MB).
+- Through the scheduled task **Dashboard → Scheduled Tasks → Update GeoIP databases**, which runs at startup, every 24 hours, and right away when a save turns the box on, or turns a detector on while the box is ticked.
+- One file per month (`dbip-city-lite-2026-11.mmdb`). A run asks DB-IP for the current month and keeps the previous one until DB-IP publishes it; with the current month already on disk it makes no request at all.
+- Each file is checked before it is used: at most 512 MB unpacked, the expected database type, and the fields the detectors read. A failed download leaves the release already on disk in use, and the task shows as failed with the reason.
+- An older release is deleted once a newer one is in place.
+
+While the box is ticked, the three path fields are greyed out and not read; they keep their values for when you untick it. The Diagnostics tab gets a **GeoIP automatic update** row with the release of each database on disk and how the last run went.
+
+DB-IP Lite is licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/): [IP Geolocation by DB-IP](https://db-ip.com). The settings page shows the same credit.
+
+**Your own files (MaxMind GeoLite2, or any MaxMind DB file).** Leave the box unticked and set the paths in **Settings → Suspicious-login detection** and **Settings → Impossible-Travel Detection**. GeoLite2 needs a [free MaxMind account](https://www.maxmind.com/en/geolite2/signup). To keep the files current, run MaxMind's [geoipupdate](https://github.com/maxmind/geoipupdate), or any job that writes the new file and renames it over the old one. When the plugin next reads a database (a sign-in, a Diagnostics run), at most every 30 seconds, it checks whether the file was replaced and reopens it without a restart; a replacement that does not open leaves the previous copy in use.
+
+---
+
 ## ✈️ Impossible-travel detection (v2.0)
 
 Flags sign-ins where the geographic distance vs. elapsed time exceeds commercial-jet cruise speed. London → Tokyo in 30 minutes ≈ Mach 20: notification fires.
 
-**Requires:** MaxMind GeoLite2-City.mmdb. [Free account](https://www.maxmind.com/en/geolite2/signup), download the City DB, drop it in `/config/geoip/`, paste the path in **Settings → Impossible-Travel Detection**. The path must be the one the Jellyfin process sees (inside the container, for Docker) and readable by the user Jellyfin runs as; the Diagnostics tab tells you which of those is not the case.
+**Requires:** a City database. Either tick **Settings → GeoIP databases → "Download and update the databases automatically"** and the plugin downloads DB-IP City Lite (see [GeoIP databases](#-geoip-databases-351)), or use MaxMind GeoLite2-City.mmdb: [free account](https://www.maxmind.com/en/geolite2/signup), download the City DB, drop it in `/config/geoip/`, paste the path in **Settings → Impossible-Travel Detection**. The path must be the one the Jellyfin process sees (inside the container, for Docker) and readable by the user Jellyfin runs as; the Diagnostics tab tells you which of those is not the case.
 
 **Signal path:** Triggers the same Notification channels the plugin already uses (ntfy, Gotify, Telegram, webhook, admin emails). Includes distance, duration, inferred speed, and country hop in the message.
 
-The **Enable** box is on by default, but the detector does nothing until the city DB is in place and its path is set.
+The **Enable** box is on by default, but the detector does nothing until a City database is in place: automatic GeoIP updates on, or the city DB path set.
 
-**Geographic checks done outside the plugin (#258):** if a WAF, CrowdSec, a firewall or another layer in front of Jellyfin already covers this, tick **Settings → Impossible-Travel Detection → "Geographic checks are done outside this plugin"** (default off). While impossible-travel detection is off or has no city DB path set, the security score then leaves the impossible-travel factor out of the total instead of counting it as failed, and its card reads "Not counted". The score reads these two settings and does not check that the City database loads. The plugin cannot see that outside protection, so the factor earns no points for it, and a detector that is enabled with a city DB path set keeps its 7 points whatever the setting says. The setting does not turn either detector on or off.
+**Geographic checks done outside the plugin (#258):** if a WAF, CrowdSec, a firewall or another layer in front of Jellyfin already covers this, tick **Settings → Impossible-Travel Detection → "Geographic checks are done outside this plugin"** (default off). While impossible-travel detection is off or has no City database (no city DB path set and automatic GeoIP updates off), the security score then leaves the impossible-travel factor out of the total instead of counting it as failed, and its card reads "Not counted". The score reads these settings and does not check that the City database loads. The plugin cannot see that outside protection, so the factor earns no points for it, and a detector that is enabled with a City database (a path set, or automatic GeoIP updates on) keeps its 7 points whatever the setting says. The setting does not turn either detector on or off.
 
 ---
 
@@ -746,7 +769,7 @@ In v2.5.20, posture checks initialise independently on Jellyfin 10.11.11. A fail
 | Enforcement | 15 | `RequireForAll` is on |
 | Audit chain | 10 | Hash chain is intact (no breakage) |
 | IP ban | 8 | Brute-force banning enabled with sane threshold |
-| Impossible travel | 7 | Impossible-travel detection enabled with `GeoIpCityDbPath` set (the path, not whether the file loads). Left out of the total, instead of failed, when it is not and "Geographic checks are done outside this plugin" is on (#258) |
+| Impossible travel | 7 | Impossible-travel detection enabled with `GeoIpCityDbPath` set or automatic GeoIP updates on (the settings, not whether the file loads). Left out of the total, instead of failed, when it is not and "Geographic checks are done outside this plugin" is on (#258) |
 | HIBP | 5 | Have-I-Been-Pwned password check enabled |
 | Clean 7-day audit | 5 | No failed admin sign-ins in the last 7 days |
 | Require-to-disable | 8 | `RequireTwoFactorToDisable` is on |
@@ -882,6 +905,43 @@ Hiding the passkey button does not turn passkeys off: they keep working at the 2
 **Account page for SSO users (#247):** **Settings → Hardening → "Hide this plugin's 2FA setup from users who sign in with SSO"** (default off) does the same for the account page users open from the user menu. For a user who has a linked identity provider and is not an administrator, the page stops offering the authenticator app, passkeys, the email code, "I lost my phone" and the linked sign-in methods, and the status card names the provider they sign in through. Administrators always see the full page, because they can still sign in with a password and that path needs the plugin's 2FA. A factor the user already has stays visible so it can be removed, and the email card stays while password recovery by email is on, since it holds the recovery address. The App Passwords card does not depend on this setting: it shows to anyone allowed to create app passwords (see [app passwords](#native-apps-that-cant-do-the-pairing-flow-scripts-older-tools)). The setting only changes the page: no factor is turned off and the endpoints keep working. Pair it with **Disable password sign-in** so these accounts sign in only through the identity provider.
 
 ⚠ **The `/TwoFactorAuth/Login` page still works directly** even when both toggles are on. Admins/fallback users can always reach it by URL, so you don't lock yourself out of the plugin's login flow if your IdP becomes unreachable.
+
+---
+
+## 🎨 Custom CSS on the plugin's pages (#348)
+
+Six of the plugin's pages are standalone: the sign-in page (`/TwoFactorAuth/Login`), the challenge, Setup, device pairing confirmation, password reset and set password pages. They don't load Jellyfin's web client (`index.html`), so the custom CSS from **Dashboard → Branding** never reached them, and neither did anything a theme injects into `index.html`.
+
+**Settings → Hardening → "Apply the server's custom CSS (Dashboard → Branding) to this plugin's own pages"** (default off) adds that CSS to the six pages the way Jellyfin Web applies it: a script adds a `<style>` element with the Branding text to the page, after the page's own styles, so a custom rule wins over a built-in rule of the same specificity. The Branding text travels inside the page, with no second request, so a proxy or CDN can't serve an old copy of it. A theme that loads its file with `@import` from another site behaves as it does in Jellyfin Web: the page doesn't wait for that file, so if the site is slow or unreachable the page still works, with the rules written in the Branding CSS itself, and the imported rules apply when the file arrives.
+
+Every one of these pages names itself on its `<body>`: `tfa-page` on all six, plus one of `tfa-page-login`, `tfa-page-challenge`, `tfa-page-setup`, `tfa-page-pair-confirm`, `tfa-page-password-reset` and `tfa-page-set-password`. The Branding CSS also runs on every Jellyfin page, and Jellyfin has its own `.card` and `h1`, so start the rules meant for these pages with `body.tfa-page`:
+
+```css
+body.tfa-page {
+    background: #0f1724;
+}
+
+body.tfa-page .card {
+    background: #16213a;
+    border-radius: 16px;
+}
+
+body.tfa-page-login .logo {
+    color: #e5a00d;
+}
+```
+
+The body classes are the hook meant to stay. The names inside the pages (`.card`, `.logo`, `.code-input`, `#tfaLangHost` and the rest) follow each page's layout and can change when a page changes.
+
+Before you turn it on:
+
+- **Rules for plain elements apply here too.** CSS that styles `body`, `input`, `button` or `h1` for Jellyfin's pages styles them on these pages as well, which is why the setting is off by default. Look at the pages after turning it on.
+- **Some elements have inline `style` attributes or `!important` rules** (most of them on Setup, a few on the challenge, sign-in and pairing pages), which a stylesheet overrides only with `!important`.
+- **Write `url()` paths absolute** (`/web/assets/...`) or as full URLs. A relative path resolves against the page, so `assets/img/x.png` points to `/TwoFactorAuth/assets/img/x.png` here and to `/web/assets/img/x.png` in Jellyfin Web.
+- **Per-user CSS settings don't apply.** Jellyfin Web's "Disable server-provided custom CSS code" and a user's own "Custom CSS code" are saved per user in each browser, and the sign-in pages run before anyone signs in, so these pages show the server's CSS to everyone.
+- **Only apply CSS you trust.** It can restyle or hide anything on these pages, including the challenge and the recovery codes on Setup, and with attribute selectors and `url()` it can send attribute values, such as the setup QR code, to the sites it loads from. A stylesheet imported from another site is also fetched by every visitor's browser. The same CSS already runs on all of Jellyfin's own pages.
+
+The plugin's settings page already runs inside Jellyfin Web and gets the Branding CSS without this setting. The OIDC hand-off pages (the bridge that finishes an SSO sign-in, the popups that close themselves, the in-app browser breakout and the return-to-app page) are not covered: they are built in code, most show only for a moment, and some hold a sign-in token, so they stay as they are.
 
 ---
 
@@ -1259,7 +1319,7 @@ POST   /TwoFactorAuth/Sessions/{id}/Revoke               — revoke an active se
 
 - **Native clients without a browser challenge** — the official Android web shell can complete the injected 2FA/SSO hand-off, but clients such as Swiftfin, Findroid, and many TV apps do not expose that browser flow. Use device pairing or an app password for those clients.
 - **TV pairing UI** — approval and management live in the plugin's Setup/admin pages; most TV clients do not display a plugin-specific pairing screen.
-- **Quick Connect** — works as Jellyfin's normal flow but creates a session subject to 2FA enforcement (user will be blocked until they complete 2FA via `/TwoFactorAuth/Login`).
+- **Quick Connect**: works as Jellyfin's normal flow but creates a session subject to 2FA enforcement (the user is blocked until they complete 2FA). The portal can forward a challenged browser to Jellyfin's own sign-in page when it has exactly one saved server, its session matches the active client when the challenge arrives, and password sign-in is disabled for its address. With multiple saved servers or unverified recovery, the portal keeps its password form.
 - **Email OTP requires admin to set per-user email** — Jellyfin's user entity doesn't expose email consistently across versions, so admins enter emails in the Users tab.
 - **Cookie isn't bound to IP** — a stolen trust cookie works from any IP for 30 days, within the signed deviceId. Revoke the device in admin if a browser is compromised.
 
