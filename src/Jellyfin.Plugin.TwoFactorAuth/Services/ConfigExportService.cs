@@ -309,7 +309,7 @@ public class ConfigExportService
             catch (System.Text.Json.JsonException ex) { return new ImportResult(false, $"Decrypted payload malformed: {ex.Message}"); }
             if (full is null) return new ImportResult(false, "Decrypted payload was null");
 
-            var refusal = await ApplyConfiguration(full.Configuration, full.Users).ConfigureAwait(false);
+            var (refusal, _) = await ApplyConfiguration(full.Configuration, full.Users).ConfigureAwait(false);
             if (refusal is not null) return refusal;
             if (full.Users.Count > 0)
             {
@@ -334,8 +334,10 @@ public class ConfigExportService
             catch (System.Text.Json.JsonException ex) { return new ImportResult(false, $"Payload malformed: {ex.Message}"); }
             if (plain is null) return new ImportResult(false, "Payload was null");
 
-            var refusal = await ApplyConfiguration(plain.Configuration).ConfigureAwait(false);
+            var (refusal, retired) = await ApplyConfiguration(plain.Configuration).ConfigureAwait(false);
             if (refusal is not null) return refusal;
+            if (retired > 0)
+                warnings.Add($"Account links retired for {retired} user(s) whose OIDC provider changed; they link again from Setup");
             if (plain.RedactedFields.Count > 0)
                 warnings.Add($"Re-enter secrets after import: {string.Join(", ", plain.RedactedFields)}");
         }
@@ -343,7 +345,12 @@ public class ConfigExportService
         return new ImportResult(true, null, warnings);
     }
 
-    private async Task<ImportResult?> ApplyConfiguration(PluginConfiguration imported, IReadOnlyList<UserTwoFactorData>? replacements = null)
+    /// <summary>Apply an imported configuration. Refuses (non-null refusal) when
+    /// disabling passkeys would lock a user out; otherwise applies it. Account
+    /// links under OIDC slugs whose provider changes are retired first
+    /// (<see cref="OidcLinkRetirement"/>). Returns the refusal (null on success)
+    /// and the number of users whose links were retired.</summary>
+    private async Task<(ImportResult? Refusal, int Retired)> ApplyConfiguration(PluginConfiguration imported, IReadOnlyList<UserTwoFactorData>? replacements = null)
     {
         var live = _configAccessor();
         var json = System.Text.Json.JsonSerializer.Serialize(imported);
@@ -363,7 +370,16 @@ public class ConfigExportService
         }
         catch (PasskeyDisableException refusal)
         {
-            return new ImportResult(false, refusal.Message);
+            return (new ImportResult(false, refusal.Message), 0);
+        }
+
+        var changedProviders = OidcLinkRetirement.ChangedProviderIds(live.OidcProviders, clone.OidcProviders);
+        var retired = await OidcLinkRetirement.RetireAsync(_store, changedProviders, "configuration imported").ConfigureAwait(false);
+        if (retired.Count > 0)
+        {
+            _logger.LogWarning(
+                "Configuration import changed OIDC provider(s) {Providers}; retired their account links for {Count} user(s)",
+                string.Join(", ", changedProviders), retired.Count);
         }
 
         // Mutate the live config in place via reflection so any held reference to
@@ -377,7 +393,7 @@ public class ConfigExportService
 
         Plugin.Instance?.SaveConfiguration();
         _logger.LogInformation("Plugin configuration applied from import");
-        return null;
+        return (null, retired.Count);
     }
 
     private void SanitizeImportedConfig(PluginConfiguration c)

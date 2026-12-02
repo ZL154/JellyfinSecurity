@@ -12,6 +12,7 @@ using MediaBrowser.Common.Plugins;
 using MediaBrowser.Controller.Authentication;
 using MediaBrowser.Model.Plugins;
 using MediaBrowser.Model.Serialization;
+using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.TwoFactorAuth;
@@ -47,6 +48,10 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     }
 
     public static Plugin? Instance { get; private set; }
+
+    /// <summary>[#351] Where automatic GeoIP updates keep the downloaded
+    /// databases: the "geoip" folder inside the plugin's data folder.</summary>
+    public string GeoIpDownloadDirectory => GeoIpDownloadService.DirectoryFor(ApplicationPaths);
 
     /// <summary>Checks whether the blank-password gate and the current provider
     /// assignment rule out ordinary password sign-in for this resolved account.</summary>
@@ -121,6 +126,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// </summary>
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
     {
+        var before = Configuration;
         if (configuration is PluginConfiguration incoming)
         {
             // [#345] Inspect the exact object Jellyfin materialized, before secrets
@@ -131,9 +137,55 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                     .EnsureCanApplyAsync(Configuration, incoming).GetAwaiter().GetResult();
             }
             ConfigSecrets.KeepSaved(incoming, Configuration);
+            RetireLinksOfChangedProviders(incoming);
         }
 
         base.UpdateConfiguration(configuration);
+
+        // [#351] Turning automatic GeoIP updates on, or a detector on while
+        // they are on, downloads what is missing now instead of at the next
+        // scheduled run.
+        if (configuration is PluginConfiguration saved && GeoIpDownloadService.ShouldRunAfterSave(before, saved))
+        {
+            QueueGeoIpUpdate();
+        }
+    }
+
+    // Resolved when needed, like the user manager in OnUninstalling, so
+    // building the plugin does not pull in the task manager. A failure to
+    // queue never fails the save: the task still runs on its schedule.
+    private void QueueGeoIpUpdate()
+    {
+        try
+        {
+            _appHost.Resolve<ITaskManager>().QueueScheduledTask<GeoIpUpdateTask>();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[2FA] Could not start the GeoIP update now; it runs at its next scheduled time");
+        }
+    }
+
+    /// <summary>
+    /// This generic save can add, remove or re-point OIDC providers too.
+    /// Account links under a slug whose provider changes are retired before
+    /// the new settings take effect, as the provider editor does
+    /// (<see cref="OidcLinkRetirement"/>). If that fails, the save fails, so
+    /// it can be retried.
+    /// </summary>
+    private void RetireLinksOfChangedProviders(PluginConfiguration incoming)
+    {
+        var changed = OidcLinkRetirement.ChangedProviderIds(Configuration.OidcProviders, incoming.OidcProviders);
+        if (changed.Count == 0) return;
+        var store = _appHost.Resolve<UserTwoFactorStore>();
+        if (store is null) return;
+        var retired = OidcLinkRetirement.RetireAsync(store, changed, "configuration saved").GetAwaiter().GetResult();
+        if (retired.Count > 0)
+        {
+            _logger.LogWarning(
+                "[2FA] Settings save changed OIDC provider(s) {Providers}; retired their account links for {Count} user(s)",
+                string.Join(", ", changed), retired.Count);
+        }
     }
 
     public override string Name => "Jellyfin Security";
