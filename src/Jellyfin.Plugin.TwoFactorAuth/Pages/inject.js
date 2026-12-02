@@ -11,13 +11,10 @@
     function jellyfinBasePath() {
         try {
             var path = window.location.pathname || '';
-            var lower = path.toLowerCase();
-            var markers = ['/web', '/twofactorauth'];
-            var cut = -1;
-            for (var i = 0; i < markers.length; i++) {
-                var at = lower.indexOf(markers[i]);
-                if (at >= 0 && (cut < 0 || at < cut)) cut = at;
-            }
+            // [#360] The mount can itself contain web or TwoFactorAuth directories.
+            var cut = path.search(/\/web(?:\/index\.html)?\/*$/i);
+            if (cut < 0) cut = path.search(/\/twofactorauth\/[^/]+\/*$/i);
+            if (cut < 0) cut = path.search(/\/(?:web|twofactorauth)(?=\/|$)/i);
             return cut >= 0 ? path.substring(0, cut).replace(/\/+$/, '') : '';
         } catch (e) { return ''; }
     }
@@ -284,6 +281,46 @@
         honorSessionHandoff(window.Storage.prototype, window.localStorage, window.sessionStorage,
             isExplicitLoginRoute, Date.now());
     } catch (e) { /* storage unavailable: nothing was handed over */ }
+    // [#360] A child mount can be named after a controller. Matching the whole
+    // endpoint keeps Movies/Users/Me from being treated as the parent's Users/Me.
+    var TFA_RECOVERY_ENDPOINTS = [
+        'userviews', 'system/endpoint', 'quickconnect/enabled',
+        'users/me', 'displaypreferences/usersettings', 'playback/bitratetest'
+    ];
+    function markChallengedSession(portal, responseUrl) {
+        try {
+            var key = '__tfa_portal_recovery';
+            sessionStorage.removeItem(key);
+            if (!responseUrl) return false;
+            // [#360] A redirected response or a sibling mount can belong to another server.
+            var api = window.ApiClient;
+            if (!api || typeof api.serverAddress !== 'function') return false;
+            var base = new URL(api.serverAddress());
+            var prefix = base.pathname.replace(/\/+$/, '') + '/';
+            var source = new URL(responseUrl);
+            var target = new URL(portal, window.location.origin);
+            if (base.origin !== window.location.origin || source.origin !== base.origin || target.origin !== base.origin
+                || target.pathname !== prefix + 'TwoFactorAuth/Login' || source.pathname.indexOf(prefix) !== 0) return false;
+            var route = source.pathname.substring(prefix.length).toLowerCase();
+            if (TFA_RECOVERY_ENDPOINTS.indexOf(route) < 0) return false;
+
+            // [#360] The 403 names no account. Only forward a single saved session
+            // that the active client still identifies when the response arrives.
+            var servers = (JSON.parse(localStorage.getItem('jellyfin_credentials')) || {}).Servers;
+            if (!Array.isArray(servers) || servers.length !== 1) return false;
+            var entry = servers[0];
+            if (!entry || !isFilledString(entry.Id) || !isFilledString(entry.UserId)
+                || !isFilledString(entry.AccessToken) || entry.AccessToken.length <= TFA_HANDOFF_TOKEN_TAIL
+                || typeof api.serverId !== 'function' || api.serverId() !== entry.Id
+                || typeof api.getCurrentUserId !== 'function' || api.getCurrentUserId() !== entry.UserId
+                || typeof api.accessToken !== 'function' || api.accessToken() !== entry.AccessToken) return false;
+
+            var value = JSON.stringify({at: Date.now(), server: entry.Id, user: entry.UserId,
+                tokenTail: entry.AccessToken.slice(-TFA_HANDOFF_TOKEN_TAIL)});
+            sessionStorage.setItem(key, value);
+            return sessionStorage.getItem(key) === value;
+        } catch (e) { return false; }
+    }
     // [v2.5.14] (#99/#98) Escape hatch for the soft-lock. When the pending flag
     // is armed, every non-auth fetch/XHR is short-circuited with a synthetic 403.
     // If the user is NOT actively on a 2FA page completing the challenge, that
@@ -324,7 +361,11 @@
                 return;
             }
         } catch (e) { /* fall back to the standalone portal */ }
-        try { window.location.href = serverUrl('TwoFactorAuth/Login'); } catch (e) {}
+        try {
+            var portal = serverUrl('TwoFactorAuth/Login');
+            if (!inEmbeddedWebView() && markChallengedSession(portal, arguments[0])) portal += '#tfa-recovery';
+            window.location.href = portal;
+        } catch (e) {}
     }
     // [v2.5.16] (#100, Re4mstr) Enforce the OIDC force-password-onboarding step so
     // a flagged user can't escape it by pressing Back. The OIDC bridge sets
@@ -539,7 +580,7 @@
                 // [v2.5.14] (#99) Don't just dead-end every call with a synthetic
                 // 403 (which Jellyfin Web surfaces as "server cannot be reached");
                 // move the user to the 2FA portal so they can actually complete it.
-                redirectToTfaPortal();
+                redirectToTfaPortal(false);
                 return Promise.resolve(syntheticTfaBlockedResponse());
             }
 
@@ -585,7 +626,8 @@
                         // else, send them to the portal instead of silently arming
                         // the flag and freezing the app.
                         if (!isAuthPath(url)) {
-                            redirectToTfaPortal();
+                            redirectToTfaPortal(resp.status === 403 && (body.twoFactorRequired === true || body.TwoFactorRequired === true)
+                                && resp.url);
                         }
                     }
                     // [v2.5.10] (#55) account-lockout message on the login page.
@@ -745,7 +787,8 @@
                     // [v2.5.14] (#99) Same soft-lock escape as the fetch path —
                     // a non-auth XHR reporting 2FA-required has no challenge
                     // token to redirect to, so route the user to the portal.
-                    redirectToTfaPortal();
+                    redirectToTfaPortal(xhr.status === 403 && (body.twoFactorRequired === true || body.TwoFactorRequired === true)
+                        && xhr.responseURL);
                 }
             });
         }
@@ -762,7 +805,7 @@
     var dashboardNavBundles = {};
     var dashboardNavLanguageRequest = 0;
     function currentDashboardLanguage() {
-        var supported = ['en', 'de', 'es', 'fr', 'it', 'ja', 'pt', 'zh'];
+        var supported = ['en', 'de', 'es', 'fr', 'it', 'ja', 'pl', 'pt', 'zh'];
         try {
             var lang = String(document.documentElement.getAttribute('lang') || '')
                 .split('-')[0]
@@ -1261,9 +1304,33 @@
         if (!el) return null;
         return el.closest('.inputContainer') || el;
     }
+    // jellyfin-web keeps earlier views in the DOM, hidden. Entering login again
+    // (e.g. the header logo -> #/login?serverid=...) builds a NEW #loginPage
+    // while the old one, holding our injected nodes, stays hidden - so a
+    // document-wide id guard found the stale node and the visible form got
+    // nothing. Resolve the login view that is actually on screen.
+    function visibleLoginRoot() {
+        try {
+            var pages = document.querySelectorAll('[id="loginPage"]');
+            for (var i = 0; i < pages.length; i++) {
+                if (pages[i].getClientRects().length) return pages[i];
+            }
+        } catch (e) { /* ignore */ }
+        return document;
+    }
+    // Returns the injected node if it lives in the visible login view; a copy
+    // stranded in a hidden view is removed so it can be injected again.
+    function liveInjected(id, root) {
+        var el = document.getElementById(id);
+        if (!el) return null;
+        if (root === document || root.contains(el)) return el;
+        el.remove();
+        return liveInjected(id, root);
+    }
     function applyPasswordLoginGate() {
         if (!isLoginPage() || _tfaPublicCfg === null) return;
-        var form = document.querySelector('.manualLoginForm') || document.querySelector('form');
+        var loginRoot = visibleLoginRoot();
+        var form = loginRoot.querySelector('.manualLoginForm') || loginRoot.querySelector('form');
         if (!form) return;
         var REVEAL_ID = '__tfa_pw_reveal';
         var wraps = [
@@ -1274,15 +1341,17 @@
         if (!_tfaPublicCfg.passwordLoginDisabled || window.__tfaPwRevealed) {
             // Not gated (or the user revealed it): make sure everything is visible.
             wraps.forEach(function (w) { if (w) w.style.display = ''; });
-            var ex0 = document.getElementById(REVEAL_ID); if (ex0 && _tfaPublicCfg.passwordLoginDisabled !== true) ex0.remove();
+            var ex0 = liveInjected(REVEAL_ID, loginRoot); if (ex0 && _tfaPublicCfg.passwordLoginDisabled !== true) ex0.remove();
             return;
         }
         wraps.forEach(function (w) { if (w) w.style.display = 'none'; });
-        if (!document.getElementById(REVEAL_ID)) {
+        if (!liveInjected(REVEAL_ID, loginRoot)) {
             var link = document.createElement('a');
             link.id = REVEAL_ID;
             link.href = '#';
             link.textContent = (_tfaPublicCfg.passwordLoginRevealText || T('tfa.login.pw_reveal', 'Sign in with a password instead'));
+            // tfa-i18n may still be loading here; let 'tfa-i18n-ready' re-translate the fallback.
+            if (!_tfaPublicCfg.passwordLoginRevealText) link.setAttribute('data-i18n-key', 'tfa.login.pw_reveal');
             link.style.cssText = 'display:block;margin-top:12px;text-align:center;color:#7d828b;font-size:13px;cursor:pointer;';
             link.addEventListener('click', function (e) {
                 e.preventDefault();
@@ -1422,7 +1491,10 @@
         // [v2.5.16] (#79) also hide it when there's no visible password field at all.
         hideForgotPasswordWhenNoPassword();
         var hideTwoFa = !!_tfaPublicCfg.hideBuiltInTwoFactorButton;
-        var hidePasskey = !!_tfaPublicCfg.hideBuiltInPasskeyButton;
+        // [#345] With passkeys turned off on the server, passkey sign-in is
+        // refused, so the button goes too. A missing field (an older server,
+        // or public-config not read) keeps it, as before.
+        var hidePasskey = !!_tfaPublicCfg.hideBuiltInPasskeyButton || _tfaPublicCfg.passkeysEnabled === false;
         var signInBtn = document.querySelector('.manualLoginForm button[type="submit"], .manualLoginForm .raised, form button[type="submit"]');
         if (!signInBtn) return;
         // [v2.5.7] (issue #48): if the admin re-enabled a button on a page
@@ -2106,8 +2178,9 @@
 
     function injectOidcButtons() {
         if (!isLoginPage()) return;
-        if (document.getElementById(OIDC_BUTTONS_ID)) return;
-        var anchor = document.querySelector('.manualLoginForm button[type="submit"], .manualLoginForm .raised, form button[type="submit"]');
+        var loginRoot = visibleLoginRoot();
+        if (liveInjected(OIDC_BUTTONS_ID, loginRoot)) return;
+        var anchor = loginRoot.querySelector('.manualLoginForm button[type="submit"], .manualLoginForm .raised, form button[type="submit"]');
         if (!anchor) return;
 
         // Fetch providers (anonymous via the public list — but we don't have
