@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Type-Plugin-00a4dc?style=for-the-badge&labelColor=000000&color=00a4dc" />
   <img src="https://img.shields.io/badge/System-Security%20Suite-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
   <!-- Static version badge — bump on each release. Switched from img.shields.io/github/v/release because that endpoint periodically returns 'unable to select next GitHub token from pool'. -->
-  <img src="https://img.shields.io/badge/Version-v2.7.0-00a4dc?style=for-the-badge&labelColor=000000&color=00a4dc" />
+  <img src="https://img.shields.io/badge/Version-v2.8.0-00a4dc?style=for-the-badge&labelColor=000000&color=00a4dc" />
   <img src="https://img.shields.io/badge/License-MIT-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b" />
 </p>
 
@@ -24,7 +24,7 @@
   <a href="https://github.com/ZL154/JellyfinSecurity/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ZL154/JellyfinSecurity/ci.yml?branch=main&style=for-the-badge&labelColor=000000&label=CI&logo=github&logoColor=white" alt="CI" /></a>
   <a href="https://github.com/ZL154/JellyfinSecurity/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/ZL154/JellyfinSecurity/codeql.yml?branch=main&style=for-the-badge&labelColor=000000&label=CodeQL&logo=github&logoColor=white" alt="CodeQL" /></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/ZL154/JellyfinSecurity"><img src="https://img.shields.io/ossf-scorecard/github.com/ZL154/JellyfinSecurity?style=for-the-badge&labelColor=000000&label=OSSF%20Score&color=00a4dc" alt="OpenSSF Scorecard" /></a>
-  <a href="https://github.com/ZL154/JellyfinSecurity/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-1211%20passing-00a4dc?style=for-the-badge&labelColor=000000&logo=xunit&logoColor=white" alt="Tests" /></a>
+  <a href="https://github.com/ZL154/JellyfinSecurity/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/tests-2163%20passing-00a4dc?style=for-the-badge&labelColor=000000&logo=xunit&logoColor=white" alt="Tests" /></a>
   <a href="https://github.com/ZL154/JellyfinSecurity/blob/main/SECURITY.md"><img src="https://img.shields.io/badge/Security-Policy-0b0b0b?style=for-the-badge&labelColor=000000&color=2b2b2b&logo=gitbook&logoColor=white" alt="Security policy" /></a>
   <a href="https://github.com/ZL154/JellyfinSecurity/wiki"><img src="https://img.shields.io/badge/Docs-Wiki-00a4dc?style=for-the-badge&labelColor=000000&color=00a4dc&logo=gitbook&logoColor=white" alt="Wiki" /></a>
 </p>
@@ -51,7 +51,7 @@ Comprehensive authentication and hardening for Jellyfin: TOTP, passkeys, email O
 You don't have to take my word for it. Every signal below is automated and
 visible to anyone, including you:
 
-- **[CI badge](https://github.com/ZL154/JellyfinSecurity/actions/workflows/ci.yml)** — every push and PR builds and runs the full xUnit test suite (1211 tests covering crypto, parsers, authentication flows, translations, and middleware). Green = tests pass.
+- **[CI badge](https://github.com/ZL154/JellyfinSecurity/actions/workflows/ci.yml)** — every push and PR builds and runs the full xUnit test suite (2163 tests covering crypto, parsers, authentication flows, translations, and middleware). Green = tests pass.
 - **[CodeQL badge](https://github.com/ZL154/JellyfinSecurity/actions/workflows/codeql.yml)** — GitHub's static security scanner runs the `security-extended` + `security-and-quality` C# query packs on every push, PR, and weekly. Green = no security findings.
 - **[OpenSSF Scorecard](https://securityscorecards.dev/viewer/?uri=github.com/ZL154/JellyfinSecurity)** — the Linux Foundation's automated security-posture rating (0–10). Scores branch protection, CodeQL, dependency updates, pinned actions, signed releases, security policy, token permissions, and more. Click the badge to see the per-check breakdown.
 - **[Test suite](https://github.com/ZL154/JellyfinSecurity/actions/workflows/ci.yml)** — 597 xUnit tests covering the security-critical code paths (cookie HMAC, TOTP replay protection, recovery-code PBKDF2, CIDR parser, X-Forwarded-For trust-walk, refuse-LAN-bypass-when-XFF-missing guard, device-token binding, AES-GCM v2 AAD, HIBP k-anonymity hashing, atomic challenge consumption, OIDC redirect_uri proxy-header resolution, OIDC userinfo claim merge, SMTP port 465 socket-option mapping, step-up code verification, step-up action classification, ChallengeStore step-up tokens). Runs on every PR + push.
@@ -66,24 +66,25 @@ visible trust signals is treated as a high-priority bug.
 
 ---
 
-## 🆕 What's new in v2.7.0
+## 🆕 What's new in v2.8.0
 
-**Sign-in for the clients and proxies that can't show a challenge, usernameless passkeys, and a batch of login/lockout/passkey fixes.** A large release built mostly from contributor pull requests by @camarigor, with fixes from @cterence and @Samalbert977. Every new sign-in feature is opt-in and off by default. In-place upgrade from any 2.5.x or 2.6.x, no schema migration or config reset.
+**A CVE dependency fix and OIDC hardening from @libussa, a batch of features and fixes from @camarigor, and a Polish translation from @przeniek.** Every new setting is opt-in and off by default. In-place upgrade from any 2.5.x, 2.6.x or 2.7.x, no schema migration or config reset.
 
-**v2.7.0**
+**v2.8.0**
 
-- **➡️ Straight to your SSO provider** *(#297, camarigor; opt-in)* — an SSO-only server can open the provider's sign-in without a click, with loop guards and an `?oidcAuto=0` escape.
-- **🏠 Sign in through a trusted reverse proxy** *(#298, camarigor; opt-in, off by default)* — header sign-in for NetBird / Authelia / oauth2-proxy, believed only from a trusted-proxy CIDR checked against the raw peer, same-origin `Sec-Fetch-Site`, a single clean header, a rate limit, and an admin refusal unless allowed.
-- **🔢 Code after the password, or sent to the app** *(#312 / #313, camarigor; opt-in)* — an app that can't show the challenge signs in with the password followed by the 6-digit code (`MyPassword123456`), or the challenge emails/Telegrams an 8-digit code to re-enter.
-- **🔑 Usernameless passkey sign-in** *(#319, camarigor)* — leave the username empty and pick a passkey; the server names the account. The bridge token no longer lands in the password field (#332), and a passkey registered only for passwordless sign-in no longer forces a 2FA challenge after a password (#339, on by default).
-- **🛡️ Step-up to change where codes go** *(#305, camarigor)* — the Email / Telegram link/unlink endpoints are gated like other factor changes, closing a gap where a hijacked session could redirect your one-time codes.
-- **🧹 Login/lockout correctness** — a 2FA challenge no longer counts as a failed sign-in and an expired lockout self-clears (#329); a password change clears the plugin's temporary lockout; approved Quick Connect tokens are no longer blocked (#304); the standard-login redirect loop is fixed (#295, Samalbert977); `PW` is accepted as the password field for go-jellyfin clients (#316, cterence).
-- **🔒 OIDC auto-created users never inherit a disabled state** *(#243)* — the template-policy copy no longer carries `IsDisabled`.
-- **🌍 Localized reset and sign-in-code emails** *(#318, camarigor)*, and the settings page loads behind nginx's `sync-xhr=()` example (#309).
-- **📦 Fido2 4.3.1, QRCoder 1.8.1, MailKit 4.18.2, Pkcs 10.0.14** *(#301)*; Jellyfin runtime refs stay pinned.
-- **1211 passing tests, 911 translation keys in 8 languages.** Sigstore-signed and SLSA build-provenance attested.
+- **🛡️ CVE dependency fix** *(#357, libussa)* — System.Formats.Cbor → 9.0.24 for CVE-2026-118747 (a CBOR denial-of-service pulled in via Fido2).
+- **🔗 OIDC account links bound to the issuer** *(#358, libussa)* — a link now carries the provider's issuer, not just the admin-editable slug plus `sub`; a renamed slug migrates its links, and links whose provider changed are retired and shown as such on Setup.
+- **✉️ OIDC email auto-fill needs a verified claim** *(#359, libussa)* — the plugin email (which receives OTP codes and reset links) is filled from the IdP only when `email_verified` is set.
+- **🔑 Turn passkeys off for the whole server** *(#345, camarigor)* — a new **Allow passkeys** setting (on by default); while off, every passkey ceremony is refused and a saved passkey stops counting as a second factor (refused while a user still relies on one, who the page then lists).
+- **🌍 Automatic GeoIP database downloads** *(#351, camarigor)* — opt-in DB-IP Lite downloads on a schedule, no account; a database file replaced on disk is reopened without a restart.
+- **🎨 Apply the server's Branding CSS to the plugin's pages** *(#348, camarigor)* — opt-in; scope your own rules with `body.tfa-page`.
+- **🧹 Login fixes** — a passwordless account no longer gets a second-factor challenge after a password (#360, camarigor); the stock login fields are hidden before first paint when password sign-in is off, so password managers don't attach (camarigor); the SSO button and the translated standard-login link stay on the visible view (przeniek); single-server browser sessions recover through the 2FA portal (camarigor).
+- **🧭 Clearer code-alone diagnostics behind a proxy** *(#367, #368)* — the refusal when the plugin can't see the client's own address now names the fix (Trusted Proxy CIDRs), and the README notes Seerr/Jellyseerr should use an app password instead.
+- **🇵🇱 Polish (pl) translation** *(przeniek)*.
+- **📦 MaxMind.Db 5.3.0, QuestPDF 2026.9.2, Fido2 4.3.2**, plus CI-action bumps; Jellyfin runtime refs stay pinned.
+- **2163 passing tests, 9 languages.** Sigstore-signed and SLSA build-provenance attested.
 
-> Earlier highlights (one-time device codes #270, Telegram codes #285, OIDC avatar refresh #286, failed-login alerts #272) are in the [Changelog](#-changelog) below.
+> Earlier highlights (usernameless passkeys #319, trusted-proxy sign-in #298, code-after-password #312/#313, OIDC auto-redirect #297) are in the [Changelog](#-changelog) below.
 
 > Full version history is in the [Changelog](#-changelog) below and on [GitHub Releases](https://github.com/ZL154/JellyfinSecurity/releases).
 
@@ -1334,6 +1335,19 @@ POST   /TwoFactorAuth/Sessions/{id}/Revoke               — revoke an active se
 ---
 
 ## 📝 Changelog
+
+### 2.8.0
+
+- Patched System.Formats.Cbor to 9.0.24 for CVE-2026-118747, a CBOR denial-of-service pulled in through Fido2 (#357, libussa).
+- Bound each OIDC account link to the provider's issuer instead of the admin-editable slug plus subject; a renamed slug migrates its links, and links whose provider changed are retired and shown as such on the Setup page (#358, libussa).
+- Required a verified `email_verified` claim before auto-filling the plugin email from an OIDC provider (#359, libussa).
+- Added a server-wide **Allow passkeys** setting (on by default); while off, every passkey ceremony is refused and a saved passkey stops counting as a second factor, and turning it off is refused while a user still relies on a passkey (#345, camarigor).
+- Added opt-in automatic GeoIP database downloads (DB-IP Lite, no account) on a schedule, and reopened a database file replaced on disk without a restart (#351, camarigor).
+- Added an opt-in setting to apply the server's Dashboard → Branding CSS to the plugin's standalone pages, scoped by `body.tfa-page` (#348, camarigor).
+- Stopped asking a passwordless account for a second factor after a password sign-in (#360, camarigor); hid Jellyfin's stock username, password and sign-in button before the login form first paints when password sign-in is off, so password managers don't attach (camarigor); kept the SSO button and the translated standard-login link on the visible login view (przeniek); recovered single-server browser sessions through the 2FA portal (camarigor).
+- Made the code-alone refusal actionable when the plugin can't see the client's own address (behind a reverse proxy not in Trusted Proxy CIDRs), in the server log and the README (#367, #368).
+- Added a Polish (pl) translation (przeniek).
+- Bumped MaxMind.Db to 5.3.0, QuestPDF to 2026.9.2 and Fido2 to 4.3.2, with CI-action updates; Jellyfin runtime references stay pinned.
 
 ### 2.7.0
 
