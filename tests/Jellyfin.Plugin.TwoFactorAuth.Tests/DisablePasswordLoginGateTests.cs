@@ -81,6 +81,25 @@ public class DisablePasswordLoginGateTests
         Assert.True(LockoutMessageMiddleware.TryMatchPasswordAuthPath(path, out _));
     }
 
+    // GHSA-hrg3: ASP.NET's :guid binder also accepts the brace ("B"),
+    // parenthesis ("P") and hex ("X") GUID forms, so Jellyfin routes and
+    // authenticates them. The gate must match every form Guid.TryParse takes,
+    // not just the N/D ones, or DisablePasswordLogin is bypassable through the
+    // braced id that the original report demonstrated returning 200.
+    [Theory]
+    [InlineData("B")]
+    [InlineData("P")]
+    [InlineData("X")]
+    [InlineData("N")]
+    [InlineData("D")]
+    public void ObsoleteByIdEndpoint_IsMatched_InEveryGuidFormTheBinderAccepts(string format)
+    {
+        var formatted = Guid.Parse(SampleUserId).ToString(format);
+        Assert.True(LockoutMessageMiddleware.TryMatchPasswordAuthPath(
+            "/Users/" + formatted + "/Authenticate", out var id));
+        Assert.Equal(Guid.Parse(SampleUserId), id);
+    }
+
     [Fact]
     public void QuickConnect_IsDeliberatelyNotMatched()
     {

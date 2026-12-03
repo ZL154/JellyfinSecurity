@@ -347,11 +347,19 @@ public class LockoutMessageMiddleware
 
     /// <summary>Jellyfin's obsolete by-id password endpoint:
     /// POST /Users/{userId}/Authenticate?pw=... . Tolerates a configured Jellyfin
-    /// BaseUrl prefix, which 10.11.x leaves in Request.Path, and both the dashed
-    /// (36-char) and undashed (32-char) GUID forms that Guid.TryParse — and
-    /// therefore ASP.NET's :guid route constraint — accept.</summary>
+    /// BaseUrl prefix, which 10.11.x leaves in Request.Path.
+    ///
+    /// SECURITY [GHSA-hrg3]: capture the WHOLE id segment and let
+    /// <see cref="Guid.TryParse"/> decide, instead of pre-filtering to the N/D
+    /// GUID characters. ASP.NET's :guid model binder also accepts the brace
+    /// ("B", <c>{...}</c>), parenthesis ("P", <c>(...)</c>) and hex ("X") forms,
+    /// so the endpoint routes for every one of them. A narrower character class
+    /// let the braced form (and the others) slip past this gate while Jellyfin
+    /// still bound and authenticated it — password sign-in stayed reachable with
+    /// DisablePasswordLogin on. Any non-GUID segment fails TryParse and passes
+    /// through; Jellyfin would not bind it either.</summary>
     private static readonly Regex ObsoleteByIdAuthPath = new(
-        @"/Users/([0-9a-fA-F-]{32,36})/Authenticate$",
+        @"/Users/([^/]+)/Authenticate$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
         TimeSpan.FromMilliseconds(250));
 
