@@ -130,4 +130,23 @@ public class OidcUserInfoExtractionTests
 
         Assert.Equal("carol@example.com", result.Email);
     }
+
+    [Fact]
+    public void ExtractSubject_ReadsTheStringSubClaim()
+    {
+        // OIDC Core 5.3.2: the caller binds this to the id_token's sub.
+        var json = Parse("""{ "sub": "user-123", "email": "a@example.com" }""");
+
+        Assert.Equal("user-123", OidcService.ExtractClaimsFromUserInfo(json).Subject);
+    }
+
+    [Theory]
+    [InlineData("""{ "email": "a@example.com" }""")]
+    [InlineData("""{ "sub": 123 }""")]
+    [InlineData("""{ "sub": null }""")]
+    public void ExtractSubject_MissingOrNonString_ReadsAsEmpty(string body)
+    {
+        // Empty means "unbound": the caller then ignores the whole response.
+        Assert.Equal(string.Empty, OidcService.ExtractClaimsFromUserInfo(Parse(body)).Subject);
+    }
 }

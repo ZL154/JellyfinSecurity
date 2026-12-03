@@ -100,10 +100,15 @@ public class OidcService : IDisposable
     // would follow it WITHOUT re-validating — defeating the SSRF guard on the
     // redirect leg. Legit OIDC endpoints never redirect these requests, so
     // refusing to follow redirects is safe and closes the bypass.
-    private static readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false })
+    private static readonly HttpClient _sharedHttp = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
         Timeout = TimeSpan.FromSeconds(15),
     };
+
+    // Production always uses _sharedHttp; the internal constructor lets tests
+    // drive the real sign-in pipeline (discovery, JWKS, token, /userinfo)
+    // against a stub handler instead of the network.
+    private readonly HttpClient _http;
 
     // SEC-M1: JWKs are cached with the same 1h TTL as discovery. IdPs rotate
     // signing keys (Google ~every few weeks); without a TTL the cache could
@@ -170,7 +175,22 @@ public class OidcService : IDisposable
         IProviderManager providerManager,
         IServerConfigurationManager serverConfig,
         ILibraryManager libraryManager)
+        : this(store, userManager, logger, providerManager, serverConfig, libraryManager, _sharedHttp)
     {
+    }
+
+    internal OidcService(
+        UserTwoFactorStore store,
+        IUserManager userManager,
+        ILogger<OidcService> logger,
+        IProviderManager providerManager,
+        IServerConfigurationManager serverConfig,
+        ILibraryManager libraryManager,
+        HttpClient http)
+    {
+        _http = http;
+        DiscoveryFetcher = url => _http.GetFromJsonAsync<JsonElement>(url);
+        JwksFetcher = url => _http.GetStringAsync(url);
         _store = store;
         _userManager = userManager;
         _logger = logger;
@@ -827,29 +847,53 @@ public class OidcService : IDisposable
         // FinalizeSignInAsync would then merge Y's groups + email into X's
         // session — crossing the identity boundary the verified id_token was
         // supposed to establish (group-allowlist satisfaction, email-based
-        // user resolution). Reject on explicit mismatch; a missing at_hash
-        // can't be validated and is allowed (some IdPs omit it).
-        if (!string.IsNullOrEmpty(accessToken) && !AtHashMatches(idToken, accessToken))
+        // user resolution). Reject on explicit mismatch.
+        //
+        // SECURITY: without at_hash the access_token is unbound here, but it
+        // is still used: FinalizeSignInAsync only accepts a /userinfo
+        // response whose sub equals the verified id_token's, so another
+        // user's access_token yields their sub and the sign-in is refused.
+        // That sub check is the binding on every path; at_hash is an extra,
+        // earlier refusal when the IdP provides it.
+        if (!string.IsNullOrEmpty(accessToken))
         {
-            _logger.LogWarning("[2FA] OIDC token-exchange refused: at_hash in id_token does not match the supplied access_token (possible token mix-up).");
-            return new CallbackResult(false, "Token verification failed: the access token does not match the id token.", null, null, null, null);
+            switch (CheckAtHash(idToken, accessToken))
+            {
+                case AtHashBinding.Mismatch:
+                    _logger.LogWarning("[2FA] OIDC token-exchange refused: at_hash in id_token does not match the supplied access_token (possible token mix-up).");
+                    return new CallbackResult(false, "Token verification failed: the access token does not match the id token.", null, null, null, null);
+                case AtHashBinding.NotAsserted:
+                    _logger.LogDebug("[2FA] OIDC token-exchange for provider {Provider}: id_token has no at_hash; /userinfo is still used and must match the id_token subject.", provider.Id);
+                    break;
+            }
         }
 
         return await FinalizeSignInAsync(provider, disc, claims, accessToken, returnUrl: string.Empty).ConfigureAwait(false);
     }
 
+    internal enum AtHashBinding
+    {
+        /// <summary>at_hash present and equal to the access_token's hash.</summary>
+        Bound,
+        /// <summary>id_token carries no at_hash: the access_token is unbound.</summary>
+        NotAsserted,
+        /// <summary>at_hash differs, or the check could not be completed.</summary>
+        Mismatch,
+    }
+
     /// <summary>SECURITY [v2.5.9] (audit medium): validate the id_token's
     /// at_hash against the access_token. at_hash = base64url(left-half(HASH(
-    /// access_token))) where HASH matches the id_token's signing alg. Returns
-    /// false ONLY on an explicit mismatch; a missing at_hash returns true
-    /// (can't bind, but don't break IdPs that omit it).</summary>
-    private static bool AtHashMatches(string idToken, string accessToken)
+    /// access_token))) where HASH matches the id_token's signing alg.
+    /// SECURITY: fails closed. Any exception is a Mismatch, never a pass. A
+    /// missing at_hash is NotAsserted, not Bound: the caller then relies on
+    /// the /userinfo sub check alone.</summary>
+    internal static AtHashBinding CheckAtHash(string idToken, string accessToken)
     {
         try
         {
             var jwt = new JwtSecurityTokenHandler().ReadJwtToken(idToken);
             var atHash = jwt.Claims.FirstOrDefault(c => c.Type == "at_hash")?.Value;
-            if (string.IsNullOrEmpty(atHash)) return true; // not asserted → cannot validate
+            if (string.IsNullOrEmpty(atHash)) return AtHashBinding.NotAsserted;
             var alg = jwt.Header.Alg ?? "RS256";
             var atBytes = Encoding.ASCII.GetBytes(accessToken);
             byte[] hash = alg switch
@@ -863,14 +907,15 @@ public class OidcService : IDisposable
             var computed = Base64Url(half);
             return CryptographicOperations.FixedTimeEquals(
                 Encoding.ASCII.GetBytes(computed),
-                Encoding.ASCII.GetBytes(atHash));
+                Encoding.ASCII.GetBytes(atHash))
+                ? AtHashBinding.Bound
+                : AtHashBinding.Mismatch;
         }
         catch
         {
-            // id_token already passed full signature verification before this
-            // is called, so a parse failure here is unexpected; don't hard-
-            // fail the exchange on a best-effort binding check.
-            return true;
+            // The id_token already passed signature verification, so this is
+            // unexpected; but an unproven binding is not a binding.
+            return AtHashBinding.Mismatch;
         }
     }
 
@@ -1071,6 +1116,28 @@ public class OidcService : IDisposable
                 // token endpoint. See GetJwksAsync for the same pattern.
                 await EnsureSafeOutboundAsync(disc.UserInfoEndpoint, provider.AllowPrivateNetworks, provider.AdditionalAllowedCidrs).ConfigureAwait(false);
                 var extra = await FetchUserInfoClaimsAsync(disc.UserInfoEndpoint, accessToken, provider.EmailClaim).ConfigureAwait(false);
+
+                // SECURITY: OIDC Core 5.3.2. The /userinfo sub MUST equal the
+                // verified id_token's sub, otherwise the response MUST NOT be
+                // used. Every claim merged below (groups, email, username,
+                // picture) runs BEFORE ResolveUserAsync, so a response for
+                // another subject would pick the Jellyfin account and its
+                // privileges. A different sub is a token mix-up: refuse. No sub
+                // at all: the response cannot be bound, so drop it.
+                if (!ReferenceEquals(extra, UserInfoExtract.Empty))
+                {
+                    if (string.IsNullOrEmpty(extra.Subject))
+                    {
+                        _logger.LogWarning("[2FA] OIDC /userinfo response for provider {Provider} has no 'sub' claim; ignoring it and continuing with id_token claims only.", provider.Id);
+                        extra = UserInfoExtract.Empty;
+                    }
+                    else if (!string.Equals(extra.Subject, claims.Subject, StringComparison.Ordinal))
+                    {
+                        _logger.LogWarning("[2FA] OIDC sign-in refused for provider {Provider}: /userinfo 'sub' does not match the id_token subject (possible token mix-up).", provider.Id);
+                        return new CallbackResult(false, "Token verification failed: the userinfo response does not match the id token.", null, null, null, null);
+                    }
+                }
+
                 if (extra.Groups.Length > 0)
                 {
                     var merged = claims.Groups
@@ -1089,6 +1156,7 @@ public class OidcService : IDisposable
                 // SECURITY [v2.5.5] (N-A20): the userinfo email is trusted on
                 // the strength of (1) a valid OIDC access_token from the
                 // token-exchange path that was bound to a signed id_token,
+                // plus the /userinfo sub matching that id_token (above),
                 // and (2) the HTTPS+IP-validated userinfo_endpoint URL
                 // (EnsureSafeOutboundAsync). Implicit threat model: a fully
                 // compromised IdP (one that can return arbitrary userinfo
@@ -1994,12 +2062,12 @@ public class OidcService : IDisposable
     internal Func<string, OidcProvider?> CurrentProviderLookup { get; set; } =
         id => Plugin.Instance?.Configuration.OidcProviders.FirstOrDefault(p => p.Id == id);
 
-    /// <summary>Network seams for the metadata fetches; tests replace them.</summary>
-    internal Func<string, Task<JsonElement>> DiscoveryFetcher { get; set; } =
-        url => _http.GetFromJsonAsync<JsonElement>(url);
+    /// <summary>Network seams for the metadata fetches; tests replace them.
+    /// Defaulted in the constructor because they close over the instance
+    /// <see cref="_http"/>, which a field initializer cannot reference.</summary>
+    internal Func<string, Task<JsonElement>> DiscoveryFetcher { get; set; }
 
-    internal Func<string, Task<string>> JwksFetcher { get; set; } =
-        url => _http.GetStringAsync(url);
+    internal Func<string, Task<string>> JwksFetcher { get; set; }
 
     internal Func<string, bool, string?, Task> OutboundCheck { get; set; }
 
@@ -2464,8 +2532,12 @@ public class OidcService : IDisposable
     // Issue #29: fetch /userinfo and extract groups/email/username claims.
     // Called from CompleteAsync to supplement id_token claims for IdPs that
     // (by default) emit some or all of these only at /userinfo — Authelia,
-    // Keycloak, Authentik. Returns an empty bundle on any failure; userinfo
-    // is best-effort and must never block sign-in for a verified id_token.
+    // Keycloak, Authentik. Returns an empty bundle on an HTTP error; userinfo
+    // is best-effort, and the only way it blocks a sign-in is a sub that
+    // differs from the id_token's (see FinalizeSignInAsync). A signed-JWT
+    // (application/jwt) response is not parsed as JSON and so contributes
+    // nothing; if that ever changes, its claims go through the same
+    // ExtractClaimsFromUserInfo + sub check.
     private async Task<UserInfoExtract> FetchUserInfoClaimsAsync(string endpoint, string accessToken, string emailClaimName = "email")
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, endpoint);
@@ -2480,9 +2552,11 @@ public class OidcService : IDisposable
         return ExtractClaimsFromUserInfo(json, emailClaimName);
     }
 
-    internal record UserInfoExtract(string[] Groups, string Email, bool EmailVerified, string Username, string Picture)
+    // Subject is the response's `sub`, empty when absent or not a string;
+    // FinalizeSignInAsync binds it to the id_token before using anything else.
+    internal record UserInfoExtract(string[] Groups, string Email, bool EmailVerified, string Username, string Picture, string Subject)
     {
-        public static UserInfoExtract Empty { get; } = new(Array.Empty<string>(), string.Empty, false, string.Empty, string.Empty);
+        public static UserInfoExtract Empty { get; } = new(Array.Empty<string>(), string.Empty, false, string.Empty, string.Empty, string.Empty);
     }
 
     /// <summary>Extract groups+roles+email+username claims from a userinfo
@@ -2630,7 +2704,13 @@ public class OidcService : IDisposable
             ? pic.GetString() ?? string.Empty
             : string.Empty;
 
-        return new UserInfoExtract(groups.ToArray(), email, emailVerified, username, picture);
+        // SECURITY: OIDC Core 5.3.2 requires `sub` as a string. A missing or
+        // non-string value reads as empty, which the caller treats as unbound.
+        var subject = json.TryGetProperty("sub", out var sb) && sb.ValueKind == JsonValueKind.String
+            ? sb.GetString() ?? string.Empty
+            : string.Empty;
+
+        return new UserInfoExtract(groups.ToArray(), email, emailVerified, username, picture, subject);
     }
 
     // Back-compat shim — earlier test files call ExtractGroupsFromJson.
