@@ -581,6 +581,32 @@ public class TwoFactorAuthController : ControllerBase
             }
 
             var userData = await _store.GetUserDataAsync(user.Id).ConfigureAwait(false);
+
+            // SECURITY [GHSA-xg22]: the standalone portal is a password sign-in
+            // path too, so DisablePasswordLogin has to hold here exactly as it
+            // does on Jellyfin's own endpoints. Without this an account with a
+            // password and no second factor could sign in with the password
+            // alone through this portal while the admin had turned password
+            // sign-in off, bypassing the identity provider entirely. Honours the
+            // same escape hatches (admin / LAN / exempt CIDRs) and the app-password
+            // allowance. (Bridge tokens aren't a case here: OIDC completes through
+            // the callback, never by typing into this form.)
+            var pwConfig = Plugin.Instance?.Configuration;
+            if (pwConfig?.DisablePasswordLogin == true
+                && !LockoutMessageMiddleware.IsPasswordLoginExempt(HttpContext, pwConfig, user)
+                && !LockoutMessageMiddleware.AppPasswordMayPass(pwConfig, userData, req.Password, _appPasswords))
+            {
+                _logger.LogWarning(
+                    "[2FA] Standalone portal sign-in refused (DisablePasswordLogin) for '{User}'.",
+                    req.Username);
+                _ipBans.RecordFailure(clientIp);
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    message = "Password sign-in is disabled on this server. Please sign in with your identity provider.",
+                    passwordLoginDisabled = true,
+                });
+            }
+
             if (!await _allowlist.IsAllowedAsync(user.Id, clientIp).ConfigureAwait(false))
             {
                 _ipBans.RecordFailure(clientIp);

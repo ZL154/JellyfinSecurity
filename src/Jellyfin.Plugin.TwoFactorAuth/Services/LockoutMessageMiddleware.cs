@@ -250,7 +250,7 @@ public class LockoutMessageMiddleware
     /// for this request despite DisablePasswordLogin — via the admin, LAN, or
     /// explicit-CIDR escape hatches. Fails OPEN (returns true) on any error so a
     /// bug here can never lock everyone out of password sign-in.</summary>
-    private bool IsPasswordLoginExempt(HttpContext context, PluginConfiguration config, Jellyfin.Database.Implementations.Entities.User? user)
+    internal static bool IsPasswordLoginExempt(HttpContext context, PluginConfiguration config, Jellyfin.Database.Implementations.Entities.User? user)
     {
         try
         {
@@ -293,9 +293,11 @@ public class LockoutMessageMiddleware
 
             return false;
         }
-        catch (Exception ex)
+        catch
         {
-            _logger.LogDebug(ex, "[2FA] password-login-exempt check threw; allowing the request");
+            // Fail OPEN: a bug in the exemption check must never lock everyone
+            // out of password sign-in. (Static so the standalone portal shares
+            // this exact decision — GHSA-xg22.)
             return true;
         }
     }
