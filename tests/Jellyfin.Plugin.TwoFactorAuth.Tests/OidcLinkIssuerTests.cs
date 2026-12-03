@@ -679,6 +679,7 @@ public sealed class OidcProviderLinkRetirementTests : IDisposable
             onboardingProofs: null!,
             sessionManager: null!,
             externalUrls: new ExternalUrlResolver(Substitute.For<IServerConfigurationManager>(), NullLogger<ExternalUrlResolver>.Instance),
+            selfServiceStepUp: new SelfServiceStepUpGate(_store, _challenges, new RateLimiter(), new StepUpService(totp, _challenges, NullLogger<StepUpService>.Instance), new EmailOtpService(NullLogger<EmailOtpService>.Instance, _store)),
             logger: NullLogger<SecurityController>.Instance)
         {
             ControllerContext = new ControllerContext { HttpContext = context },

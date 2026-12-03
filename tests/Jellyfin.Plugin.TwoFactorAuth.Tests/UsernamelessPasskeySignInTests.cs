@@ -406,6 +406,7 @@ public sealed class UsernamelessPasskeySignInTests : IDisposable
         onboardingProofs: null!,
         sessionManager: null!,
         externalUrls: null!,
+        selfServiceStepUp: null!,
         logger: NullLogger<SecurityController>.Instance)
     {
         ControllerContext = new ControllerContext { HttpContext = HttpContextFor(ClientAddress) },

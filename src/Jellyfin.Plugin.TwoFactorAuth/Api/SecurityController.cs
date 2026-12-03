@@ -69,6 +69,9 @@ public class SecurityController : ControllerBase
     private readonly ChallengeStore _challenges;
     private readonly OnboardingSessionProofStore _onboardingProofs;
     private readonly ISessionManager _sessionManager;
+    // SECURITY: the user-self step-up gate TwoFactorAuthController uses for
+    // every other factor change; linking an identity provider is one too.
+    private readonly SelfServiceStepUpGate _selfServiceStepUp;
     private readonly ILogger<SecurityController> _logger;
 
     public SecurityController(
@@ -86,6 +89,7 @@ public class SecurityController : ControllerBase
         OnboardingSessionProofStore onboardingProofs,
         ISessionManager sessionManager,
         ExternalUrlResolver externalUrls,
+        SelfServiceStepUpGate selfServiceStepUp,
         ILogger<SecurityController> logger)
     {
         _oidc = oidc;
@@ -102,6 +106,7 @@ public class SecurityController : ControllerBase
         _onboardingProofs = onboardingProofs;
         _sessionManager = sessionManager;
         _externalUrls = externalUrls;
+        _selfServiceStepUp = selfServiceStepUp;
         _logger = logger;
     }
 
@@ -883,10 +888,12 @@ public class SecurityController : ControllerBase
     /// link is required — that's the point — but the user must be authenticated,
     /// and the link is bound to THIS user in server-side state. This is how an
     /// admin links OIDC: the regular sign-in resolver refuses admin email/username
-    /// matches (anti-takeover), and this path never goes through it.</summary>
+    /// matches (anti-takeover), and this path never goes through it.
+    /// Linking adds a sign-in factor, so it takes the same step-up proof
+    /// (<paramref name="request"/>) as every other self-service factor change.</summary>
     [HttpPost("Oidc/LinkBegin/{providerId}")]
     [Authorize]
-    public async Task<IActionResult> OidcLinkBegin([FromRoute] string providerId)
+    public async Task<IActionResult> OidcLinkBegin([FromRoute] string providerId, [FromBody] StepUpCodeRequest? request = null)
     {
         if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var userId))
         {
@@ -898,6 +905,32 @@ public class SecurityController : ControllerBase
         {
             return NotFound(new { message = "Provider not found or disabled." });
         }
+
+        // SECURITY: no factor changes while the account is locked out, as for
+        // passkey registration. A session issued before the lockout must not
+        // add a way to sign in that outlives it.
+        if (await _store.IsLockedOutAsync(userId).ConfigureAwait(false))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new { message = "Account is locked out — cannot link an identity provider until lockout expires." });
+        }
+
+        // SECURITY: a linked IdP account is a permanent way in. Without this
+        // gate a hijacked session could link the attacker's own IdP account
+        // and keep signing in after the session is revoked. A provider that
+        // bypasses the plugin's 2FA (the default) lets that account skip
+        // every factor the user already has, which reduces sign-in
+        // protection, so it needs fresh proof whatever the step-up mode, like
+        // turning the passkey second factor off. Users with no factor have
+        // nothing to step up from. The proof is spent here; the pending link
+        // stays bound to this user server-side by BeginUserLinkAsync.
+        var config = Plugin.Instance?.Configuration ?? new Configuration.PluginConfiguration();
+        var userData = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
+        var reducesProtection = provider.BypassPluginTwoFa && SelfServiceFactors.HasAny(userData, config);
+        var stepUp = await _selfServiceStepUp.EnforceAsync(
+            userId, request?.Code, request?.StepUpToken, requireProof: reducesProtection).ConfigureAwait(false);
+        if (stepUp is not null) return stepUp;
+
         var redirectUri = BuildRedirectUri(provider);
         try
         {

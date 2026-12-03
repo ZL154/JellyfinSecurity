@@ -23,6 +23,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<VerifiedTokenPersistence>();
         serviceCollection.AddSingleton<ChallengeStore>();
         serviceCollection.AddSingleton<StepUpService>();
+        serviceCollection.AddSingleton<SelfServiceStepUpGate>();
         serviceCollection.AddSingleton<SecurityScoreService>();
         serviceCollection.AddSingleton<PasskeyDisableGuard>();
         serviceCollection.AddSingleton<ConfigExportService>();

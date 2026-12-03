@@ -209,7 +209,9 @@ internal sealed class DisabledPasskeyApi : IDisposable
                 configExport: null!, onboardingProofs: null!, externalUrls: null!, signInObserver: null!,
                 logger: NullLogger<TwoFactorAuthController>.Instance));
             services.AddTransient(_ => new SecurityController(null!, Bridge, Bans, allowlist, Fixture.Store, passkeys,
-                Ceremonies, Fixture.Users, Limiter, stepUp, Fixture.Challenges, null!, Fixture.Sessions, null!, NullLogger<SecurityController>.Instance));
+                Ceremonies, Fixture.Users, Limiter, stepUp, Fixture.Challenges, null!, Fixture.Sessions, null!,
+                new SelfServiceStepUpGate(Fixture.Store, Fixture.Challenges, Limiter, stepUp, new EmailOtpService(NullLogger<EmailOtpService>.Instance, Fixture.Store)),
+                NullLogger<SecurityController>.Instance));
         }).Configure(app => { app.Use((context, next) => { context.Connection.RemoteIpAddress = IPAddress.Loopback; return next(context); }); app.UseRouting(); app.UseAuthentication(); app.UseAuthorization(); app.UseEndpoints(e => e.MapControllers()); }));
         Client = _server.CreateClient();
         Client.DefaultRequestHeaders.Add("X-Test-User", Fixture.User.Id.ToString());

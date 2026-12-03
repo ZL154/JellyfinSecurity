@@ -122,7 +122,7 @@ const deferred = () => {
 };
 const stepUpRequired = () => Object.assign(new Error('step-up'), {status: 403, body: {stepUpRequired: true}});
 
-function stepUpHarness(handle) {
+function stepUpHarness(handle, extraHelpers = []) {
     const ctx = {
         window: {__tfa_userPasskeyCount: 0, __tfa_userTotpOn: false, _tfaPublicConfig: {}},
         calls: [], prompts: [], cards: [],
@@ -132,8 +132,9 @@ function stepUpHarness(handle) {
             return Promise.resolve(ctx.answer === undefined ? {stepUpToken: 'proof'} : ctx.answer);
         },
         renderAppPasswords: (canCreate, list) => ctx.cards.push([canCreate, list.length]),
+        _tr: (key, fallback) => fallback,
     };
-    const helpers = ['takeFactorRead', 'applyFactorFlags', 'canCreateAppPasswords', 'refreshFactors', 'mutateWithStepUp', 'mutateWithStepUpUrl'];
+    const helpers = ['takeFactorRead', 'applyFactorFlags', 'canCreateAppPasswords', 'refreshFactors', 'mutateWithStepUp', 'mutateWithStepUpUrl', ...extraHelpers];
     const src = 'var _factorReadSeq = 0, _factorAppliedSeq = 0;\n'
         + helpers.map(pageFunction).join('\n')
         + `\n({${helpers.join(', ')}})`;
@@ -239,3 +240,54 @@ for (const [what, start] of [['adding', "'TwoFactorAuth/Passkeys/RegisterFinish'
         assert.doesNotMatch(h, /\bloadAll\(\);/);
     });
 }
+
+// SECURITY: linking an identity provider is a factor change. The Setup page
+// sends no proof first and asks for it only when the server answers 403.
+const linkPath = 'TwoFactorAuth/Oidc/LinkBegin/my%20idp';
+const linkCalls = h => h.calls.filter(c => c[1] === linkPath);
+const linkHarness = handle => stepUpHarness(handle, ['beginProviderLink']);
+
+test('linking a provider without a step-up needs no prompt', async () => {
+    const h = linkHarness((method, path) => path === linkPath
+        ? Promise.resolve({authUrl: 'https://idp/authorize'}) : reads(() => Promise.resolve(status(0)), path));
+    assert.equal((await h.beginProviderLink('my idp')).authUrl, 'https://idp/authorize');
+    assert.equal(h.prompts.length, 0);
+    assert.deepEqual(linkCalls(h).map(c => [c[0], {...c[2]}]), [['POST', {}]]);
+});
+
+test('linking a provider prompts on the 403 and sends the proof with the retry', async () => {
+    const h = linkHarness((method, path, body) => {
+        if (path !== linkPath) return reads(() => Promise.resolve(status(1, {totpEnabled: true})), path);
+        return body && body.stepUpToken === 'proof'
+            ? Promise.resolve({authUrl: 'https://idp/authorize'}) : Promise.reject(stepUpRequired());
+    });
+    assert.equal((await h.beginProviderLink('my idp')).authUrl, 'https://idp/authorize');
+    assert.equal(h.prompts.length, 1);
+    assert.ok(h.prompts[0].opts.message);
+    assert.ok(h.prompts[0].opts.messageNoTotp);
+    assert.deepEqual(linkCalls(h).map(c => ({...c[2]})), [{}, {stepUpToken: 'proof'}]);
+});
+
+test('a typed code goes with the link retry', async () => {
+    const h = linkHarness((method, path, body) => path === linkPath
+        ? (body && body.code ? Promise.resolve({authUrl: 'x'}) : Promise.reject(stepUpRequired()))
+        : reads(() => Promise.resolve(status(0, {totpEnabled: true})), path));
+    h.answer = {code: '123456'};
+    await h.beginProviderLink('my idp');
+    assert.equal(linkCalls(h).at(-1)[2].code, '123456');
+});
+
+test('cancelling the prompt starts no link', async () => {
+    const h = linkHarness((method, path) => path === linkPath
+        ? Promise.reject(stepUpRequired()) : reads(() => Promise.resolve(status(1)), path));
+    h.answer = null;
+    await assert.rejects(h.beginProviderLink('my idp'), e => e.cancelled === true);
+    assert.equal(linkCalls(h).length, 1);
+});
+
+test('the link button goes through the step-up helper', () => {
+    assert.doesNotMatch(setup, /api\('POST', 'TwoFactorAuth\/Oidc\/LinkBegin\//);
+    const handler = setup.slice(setup.indexOf("querySelectorAll('[data-link-prov]')"));
+    assert.match(handler, /^[\s\S]*?beginProviderLink\(pid\)/);
+    assert.match(handler.slice(0, handler.indexOf('// ---- v2.0 PER-USER IP ALLOWLIST')), /if \(err && err\.cancelled\) return;/);
+});

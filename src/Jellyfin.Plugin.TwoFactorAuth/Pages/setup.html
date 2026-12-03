@@ -1063,6 +1063,17 @@
         }
 
         // ---- v2.0 SSO LINKS ----
+        // SECURITY: a linked provider is another way to sign in, often one
+        // that skips this plugin's 2FA, so LinkBegin asks for the same
+        // step-up proof as the other factor changes. mutateWithStepUp sends
+        // no proof first, prompts only on the server's 403 and retries once
+        // with the code or step-up token the prompt returns.
+        function beginProviderLink(pid) {
+            return mutateWithStepUp('POST', 'TwoFactorAuth/Oidc/LinkBegin/' + encodeURIComponent(pid), {}, {
+                message: _tr('tfa.setup.stepup.msg', 'Enter your current TOTP or recovery code to make this change.'),
+                messageNoTotp: _tr('tfa.setup.stepup.msg_no_totp', 'Confirm it is you with one of the options below to make this change.')
+            });
+        }
         function loadSsoLinks() {
             Promise.all([
                 api('GET', 'TwoFactorAuth/Oidc/MyLinks').catch(function() { return []; }),
@@ -1114,7 +1125,7 @@
                     avail.querySelectorAll('[data-link-prov]').forEach(function(btn) {
                         btn.addEventListener('click', function() {
                             var pid = btn.getAttribute('data-link-prov');
-                            api('POST', 'TwoFactorAuth/Oidc/LinkBegin/' + encodeURIComponent(pid))
+                            beginProviderLink(pid)
                                 .then(function(res) {
                                     if (!res || !res.authUrl) { return; }
                                     var pop = window.open(res.authUrl, 'tfaLink', 'width=520,height=680');
@@ -1130,7 +1141,11 @@
                                     window.addEventListener('message', onMsg);
                                 })
                                 .catch(function(err) {
-                                    alert(_tr('tfa.setup.sso.link_failed', 'Could not start linking') + ': ' + (err.message || ''));
+                                    if (err && err.cancelled) return;
+                                    var why = err && err.status === 403 && err.body && (err.body.stepUpRequired || err.body.twoFactorRequired)
+                                        ? _tr('tfa.setup.stepup.wrong_code', 'That code did not verify. Try again.')
+                                        : (err && err.message) || '';
+                                    alert(_tr('tfa.setup.sso.link_failed', 'Could not start linking') + ': ' + why);
                                 });
                         });
                     });
