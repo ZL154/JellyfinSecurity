@@ -76,56 +76,56 @@ public class RequestBlockerMiddleware
             return;
         }
 
-        // Only care about requests carrying Jellyfin auth — skip unauthenticated ones
-        var token = GetAccessToken(context);
-        if (string.IsNullOrEmpty(token))
+        // Does this request carry anything Jellyfin would read as a credential?
+        // GetAccessToken can miss a token Jellyfin still accepts (its header
+        // precedence and spacing differ), so the mere presence of an auth
+        // indicator — not our own parse — decides whether we must consult
+        // Jellyfin's authentication. A request with none carries no token at
+        // all, so Jellyfin has nothing to authenticate either.
+        if (!HasAuthIndicator(context))
         {
             await _next(context).ConfigureAwait(false);
             return;
         }
 
-        // Ask Jellyfin's CustomAuthentication handler to resolve claims for this request
-        Guid userId = Guid.Empty;
-        string? authenticatedToken = null;
+        // Ask Jellyfin's CustomAuthentication handler to resolve this request.
+        AuthenticateResult? authResult = null;
         try
         {
-            var authResult = await context.AuthenticateAsync("CustomAuthentication").ConfigureAwait(false);
-            if (authResult.Succeeded && authResult.Principal is not null)
-            {
-                authenticatedToken = authResult.Principal.FindFirst("Jellyfin-Token")?.Value;
-                var claim = authResult.Principal.FindFirst("Jellyfin-UserId")
-                    ?? authResult.Principal.FindFirst(ClaimTypes.NameIdentifier);
-                if (claim is not null)
-                {
-                    _ = Guid.TryParse(claim.Value, out userId);
-                }
-            }
+            authResult = await context.AuthenticateAsync("CustomAuthentication").ConfigureAwait(false);
         }
         catch
         {
-            // SECURITY [v2.5.9] (audit low): fail CLOSED for a blocked token.
-            // The block is keyed by the token itself (not the userId), so even
-            // when Jellyfin's auth handler throws transiently we can — and
-            // must — still refuse a token that is mid-2FA. Previously this
-            // bare catch let the request through, silently skipping the 2FA
-            // block on any auth-evaluation hiccup.
-            if (!string.IsNullOrEmpty(token) && _challengeStore.IsTokenBlocked(token))
-            {
-                _logger.LogWarning("[2FA] BLOCKED {Path} (token-scoped; auth-resolve threw) — 2FA not completed", path);
-                context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                context.Response.ContentType = "application/json";
-                await context.Response.WriteAsync(
-                    "{\"message\":\"Two-factor authentication required. Visit /TwoFactorAuth/Login to complete sign in.\",\"twoFactorRequired\":true}"
-                ).ConfigureAwait(false);
-                return;
-            }
-            // No blocked token in play — not our concern, let the pipeline handle it.
-            await _next(context).ConfigureAwait(false);
-            return;
+            // Swallow: fail closed below on any blocked token we can still see.
         }
 
-        if ((userId != Guid.Empty && _challengeStore.IsTokenBlocked(token))
-            || (authenticatedToken is not null && _challengeStore.IsTokenBlocked(authenticatedToken)))
+        var principal = authResult is { Succeeded: true, Principal: not null } ? authResult.Principal : null;
+
+        Guid userId = Guid.Empty;
+        string? authenticatedToken = null;
+        if (principal is not null)
+        {
+            var claim = principal.FindFirst("Jellyfin-UserId") ?? principal.FindFirst(ClaimTypes.NameIdentifier);
+            if (claim is not null)
+            {
+                _ = Guid.TryParse(claim.Value, out userId);
+            }
+
+            // The token Jellyfin actually authenticated. On Jellyfin 12 with
+            // legacy authorization off this can differ from GetAccessToken's
+            // pick when a request carries several — the whole point of the
+            // bypass this guards against.
+            authenticatedToken = principal.FindFirst("Jellyfin-Token")?.Value;
+        }
+
+        // A successful ticket is authoritative. Refuse a ticket whose token
+        // cannot be identified. For an unauthenticated request, preserve public
+        // endpoints while checking each supplied credential independently.
+        var blocked = principal is not null
+            ? string.IsNullOrWhiteSpace(authenticatedToken) || _challengeStore.IsTokenBlocked(authenticatedToken)
+            : HasBlockedCredential(context.Request);
+
+        if (blocked)
         {
             _logger.LogInformation("[2FA] BLOCKED {Path} user={UserId} (token-scoped) — 2FA not completed",
                 path, userId);
@@ -159,6 +159,60 @@ public class RequestBlockerMiddleware
         await _next(context).ConfigureAwait(false);
     }
 
+    // True when the request carries anything Jellyfin may treat as a credential.
+    // Presence, not a successful parse: GetAccessToken can miss a token Jellyfin
+    // still reads, so this decides when authentication must be consulted.
+    internal static bool HasAuthIndicator(HttpContext ctx)
+    {
+        var h = ctx.Request.Headers;
+        if (h["X-Emby-Token"].Count > 0
+            || h["X-MediaBrowser-Token"].Count > 0
+            || h["Authorization"].Count > 0
+            || h["X-Emby-Authorization"].Count > 0)
+        {
+            return true;
+        }
+
+        var q = ctx.Request.Query;
+        return q.ContainsKey("api_key") || q.ContainsKey("ApiKey");
+    }
+
+    private bool HasBlockedCredential(HttpRequest request)
+    {
+        var headers = request.Headers;
+        bool IsBlocked(string? value) => !string.IsNullOrWhiteSpace(value) && _challengeStore.IsTokenBlocked(value);
+
+        if (headers["X-Emby-Token"].Any(IsBlocked) || headers["X-MediaBrowser-Token"].Any(IsBlocked)
+            || request.Query["api_key"].Any(IsBlocked) || request.Query["ApiKey"].Any(IsBlocked))
+        {
+            return true;
+        }
+
+        return headers["Authorization"].Any(ContainsBlockedToken)
+            || headers["X-Emby-Authorization"].Any(ContainsBlockedToken);
+
+        bool ContainsBlockedToken(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            if (value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                return IsBlocked(value["Bearer ".Length..].Trim());
+
+            foreach (var field in value.Split(','))
+            {
+                var equals = field.IndexOf('=');
+                if (equals < 0) continue;
+                var name = field[..equals].Trim();
+                var space = name.LastIndexOf(' ');
+                if (name[(space + 1)..].Equals("Token", StringComparison.OrdinalIgnoreCase)
+                    && IsBlocked(field[(equals + 1)..].Trim().Trim('"')))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     internal static string NormalizePluginPath(string path)
     {
         var normalized = path.Length > 1 ? path.TrimEnd('/') : path;
@@ -172,6 +226,11 @@ public class RequestBlockerMiddleware
     internal static string? GetAccessToken(HttpContext ctx)
     {
         var token = ctx.Request.Headers["X-Emby-Token"].FirstOrDefault();
+        if (!string.IsNullOrEmpty(token)) return token;
+
+        // Jellyfin accepts this legacy header too; without it here a token
+        // sent this way would skip every check below.
+        token = ctx.Request.Headers["X-MediaBrowser-Token"].FirstOrDefault();
         if (!string.IsNullOrEmpty(token)) return token;
 
         var apiKeyQ = ctx.Request.Query["api_key"].FirstOrDefault()
