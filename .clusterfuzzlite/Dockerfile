@@ -10,7 +10,7 @@
 # accepts csharp from its GitHub Action wrapper. Until that day this
 # Dockerfile exists primarily for OpenSSF Scorecard's Fuzzing-check
 # scaffolding detection (which looks at file presence, not behavior).
-FROM gcr.io/oss-fuzz-base/base-builder@sha256:1f9cf74bc3d7029b528494542f9d9851b256dceed38d3f420989434dc5ae0760
+FROM gcr.io/oss-fuzz-base/base-builder@sha256:ef1a4280f887012c6ddd016b51e4452455902aacb2bb0f5d33ff03b9f17be0dd
 
 # Stage the repo and the build script at the paths CFLite expects.
 COPY . $SRC/JellyfinSecurity
