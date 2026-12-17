@@ -686,6 +686,8 @@
   "tfa.pwreset.verify": "Bestätigen",
   "tfa.pwreset.resend": "Neuen Code senden",
   "tfa.pwreset.other_method": "Andere Methode verwenden",
+  "tfa.pwreset.back_to_code": "Bereits gesendeten Code eingeben",
+  "tfa.pwreset.error_unexpected": "Die Antwort des Servers konnte nicht gelesen werden. Bitte versuchen Sie es erneut.",
   "tfa.pwreset.error_check_failed": "Dieser Link zum Zurücksetzen konnte nicht geprüft werden. Laden Sie die Seite neu, um es erneut zu versuchen.",
   "tfa.pwreset.no_method": "Für dieses Konto ist vor dem Zurücksetzen des Passworts eine zweite Bestätigung nötig, aber es steht kein Weg zum Empfang eines Codes zur Verfügung. Wenden Sie sich an Ihren Administrator.",
   "tfa.pwreset.code_sent_sms": "Wir haben Ihnen einen 6-stelligen Code per SMS geschickt.",

@@ -14,6 +14,9 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const french = JSON.parse(readFileSync(new URL('translations/fr.json', pages), 'utf8'));
 // The elements the markup starts hidden, as a browser would show them.
 const hiddenAtStart = [...html.matchAll(/\bid="([^"]+)" style="display:none;"/g)].map(m => m[1]);
+// Only the ids the markup declares exist: like a browser, the stub DOM
+// gives null for any other, so a handler bound to a missing element fails.
+const declared = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
 
 const NO_STEP = {valid: true, secondChannelRequired: false, sms: false, telegram: false, totp: false};
 const STEP = {valid: true, secondChannelRequired: true, sms: true, telegram: true, totp: true};
@@ -25,6 +28,7 @@ const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(reso
 function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=fr'} = {}) {
     const elements = new Map();
     const el = id => {
+        if (!declared.has(id)) return null;
         if (!elements.has(id)) {
             elements.set(id, {
                 id, style: {}, className: '', textContent: '', value: '', disabled: false, handlers: {},
@@ -97,9 +101,15 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
             await new Promise(resolve => setTimeout(resolve, 0));
         },
         sent: action => requests.filter(r => r.action === action),
+        // Every call as method and route, in order.
+        calls: () => requests.map(r => `${r.method} ${r.url}`),
     };
     return p;
 }
+
+const ROUTE = '../TwoFactorAuth/PasswordReset/';
+const MESSAGE = {message: 'Your password has been reset. You can now sign in.'};
+const SENT = {sent: true, expiresInMinutes: 5, resendAfterSeconds: 60};
 
 async function openPage(options) {
     const p = page(options);
@@ -120,12 +130,15 @@ test('a link that expired while the form was open fails in the page language', a
     assert.equal(p.el('submit').disabled, false);
 });
 
-test('any other server failure shows the page own failure text', async () => {
-    const p = page({answers: {Complete: [{status: 503, body: {}}]}});
+test('any other server failure checks the link again and shows the page own failure text', async () => {
+    const p = page({validate: [NO_STEP, NO_STEP], answers: {Complete: [{status: 503, body: {}}]}});
     p.translate();
     await p.submit('nouveau-mdp', 'nouveau-mdp');
     await p.settle();
+    assert.equal(p.sent('Validate').length, 2, 'the outcome is unclear, so the link is checked again');
     assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_failed']);
+    assert.equal(p.shown('form'), true, 'a link that needs no check gets the form back');
+    assert.equal(p.el('submit').disabled, false);
 });
 
 test('a message raised before the translations arrive is shown translated', async () => {
@@ -138,7 +151,7 @@ test('a message raised before the translations arrive is shown translated', asyn
 });
 
 test('success stays clean when the translations arrive after it', async () => {
-    const p = page({answers: {Complete: [{}]}});
+    const p = page({answers: {Complete: [MESSAGE]}});
     await p.submit('nouveau-mdp', 'nouveau-mdp');
     p.translate();
     await p.settle();
@@ -302,7 +315,7 @@ test('a malformed code is refused before any request', async () => {
 test('a verified code shows the form, and Complete carries the proof held in memory only', async () => {
     const p = await openPage({validate: [STEP], answers: {
         Verify: [{verified: true, completionToken: PROOF}],
-        Complete: [{message: 'Your password has been reset. You can now sign in.'}],
+        Complete: [MESSAGE],
     }});
     await p.click('useTotp');
     assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_totp']);
@@ -328,15 +341,19 @@ test('a verified code shows the form, and Complete carries the proof held in mem
     assert(p.requests.every(r => !r.url.includes(PROOF)), 'the proof never travels in a URL');
 });
 
-test('a server without a completion token still completes after the code', async () => {
-    const p = await openPage({validate: [STEP], answers: {SendSms: [{sent: true, expiresInMinutes: 5, resendAfterSeconds: 60}], Verify: [{verified: true}], Complete: [{}]}});
-    await p.click('sendSms');
-    p.el('code').value = '654321';
-    await p.click('verifyCode');
-    assert.equal(p.sent('Verify')[0].body.Method, 'sms');
-    await p.submit('nouveau-mdp', 'nouveau-mdp');
-    await p.settle();
-    assert.deepEqual(p.sent('Complete')[0].body, {Token: 'abc123', NewPassword: 'nouveau-mdp'});
+test('a Verify that answers without the completion authorization keeps the form closed', async () => {
+    for (const answer of [{verified: true}, {verified: true, completionToken: ''}, {verified: 'true', completionToken: PROOF}, {status: 200, body: undefined}]) {
+        const p = await openPage({validate: [STEP], answers: {SendSms: [{sent: true, expiresInMinutes: 5, resendAfterSeconds: 60}], Verify: [answer]}});
+        await p.click('sendSms');
+        p.el('code').value = '654321';
+        await p.click('verifyCode');
+        assert.equal(p.sent('Verify')[0].body.Method, 'sms');
+        assert.equal(p.shown('form'), false, JSON.stringify(answer));
+        assert.equal(p.shown('codeStep'), true, 'the user stays on the code entry');
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_unexpected']);
+        assert.equal(p.el('msg').className, 'msg err');
+        assert.equal(p.el('verifyCode').disabled, false);
+    }
 });
 
 test('after a 400 on Verify a link still valid means the code was wrong', async () => {
@@ -372,7 +389,7 @@ test('another method takes the user back to the list', async () => {
 test('a proof that no longer holds sends the user back to the second step, and the new proof is the one sent', async () => {
     const p = await openPage({validate: [STEP, STEP], answers: {
         Verify: [{verified: true, completionToken: PROOF}, {verified: true, completionToken: 'second-proof'}],
-        Complete: [{status: 400, body: {message: 'This reset link is invalid or has expired. Please request a new one.'}}, {}],
+        Complete: [{status: 400, body: {message: 'This reset link is invalid or has expired. Please request a new one.'}}, MESSAGE],
     }});
     await p.click('useTotp');
     p.el('code').value = '123456';
@@ -397,7 +414,7 @@ test('a proof refused by Complete is never sent again', async () => {
     // and the next try goes out without the spent proof.
     const p = await openPage({validate: [STEP, NO_STEP], answers: {
         Verify: [{verified: true, completionToken: PROOF}],
-        Complete: [{status: 400, body: {}}, {}],
+        Complete: [{status: 400, body: {}}, MESSAGE],
     }});
     await p.click('useTotp');
     p.el('code').value = '123456';
@@ -409,4 +426,227 @@ test('a proof refused by Complete is never sent again', async () => {
     await p.submit('nouveau-mdp', 'nouveau-mdp');
     await p.settle();
     assert.deepEqual(p.sent('Complete')[1].body, {Token: 'abc123', NewPassword: 'nouveau-mdp'});
+});
+
+test('a Validate answer without every flag as a boolean is a failed check', async () => {
+    for (const answer of [{valid: true}, {...STEP, secondChannelRequired: 'true'}, {...NO_STEP, totp: null}, {...EXPIRED, valid: 'false'}]) {
+        const p = await openPage({validate: [answer]});
+        assert.equal(p.shown('form'), false, JSON.stringify(answer));
+        assert.equal(p.shown('verify'), false);
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_check_failed']);
+    }
+});
+
+test('a send answered 2xx without sent: true stays on the list and says the answer was not understood', async () => {
+    for (const answer of [{status: 200, body: undefined}, {}, {sent: 'true', resendAfterSeconds: 60}, {status: 204, body: undefined}]) {
+        const p = await openPage({validate: [STEP], answers: {SendSms: [answer]}});
+        await p.click('sendSms');
+        assert.equal(p.shown('codeStep'), false, JSON.stringify(answer));
+        assert.equal(p.shown('methods'), true);
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_unexpected']);
+        assert.equal(p.el('msg').className, 'msg err');
+        assert.equal(p.el('sendSms').disabled, false, 'nothing proves a wait started');
+        assert.equal(p.shown('backToCode'), false, 'no code is known to be on its way');
+    }
+});
+
+test('a Complete answered 2xx without its message is not taken for a reset', async () => {
+    for (const answer of [{status: 200, body: undefined}, {}, {message: ''}, {status: 204, body: undefined}]) {
+        const p = await openPage({validate: [NO_STEP, NO_STEP], answers: {Complete: [answer]}});
+        await p.submit('nouveau-mdp', 'nouveau-mdp');
+        await p.settle();
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_unexpected'], JSON.stringify(answer));
+        assert.equal(p.el('msg').className, 'msg err');
+        assert.equal(p.sent('Validate').length, 2, 'the link is checked again');
+        assert.equal(p.shown('form'), true);
+        assert.equal(p.shown('subtitle'), true);
+        assert.equal(p.el('submit').disabled, false);
+    }
+});
+
+test('another method keeps a way back to the code already sent, without sending another', async () => {
+    const p = await openPage({validate: [{...STEP, totp: false}], answers: {
+        SendSms: [SENT],
+        Verify: [{verified: true, completionToken: PROOF}],
+    }});
+    assert.equal(p.shown('backToCode'), false, 'nothing sent yet');
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    assert.equal(p.shown('methods'), true);
+    assert.equal(p.el('sendSms').disabled, true, 'the shared wait blocks both sends');
+    assert.equal(p.el('sendTelegram').disabled, true);
+    assert.equal(p.shown('backToCode'), true);
+    assert.equal(p.el('backToCode').disabled, false, 'the wait never blocks the way back');
+    await p.click('backToCode');
+    assert.equal(p.shown('codeStep'), true);
+    assert.equal(p.shown('methods'), false);
+    assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms']);
+    assert.equal(p.el('code').value, '');
+    assert.equal(p.sent('SendSms').length, 1, 'no new code is sent');
+    assert.equal(p.el('resendWait').textContent, '(1:00)');
+    p.el('code').value = '246810';
+    await p.click('verifyCode');
+    assert.deepEqual(p.sent('Verify')[0].body, {Token: 'abc123', Method: 'sms', Code: '246810'});
+    assert.equal(p.shown('form'), true);
+});
+
+test('the way back outlasts the last code the link may send', async () => {
+    const p = await openPage({validate: [{...STEP, totp: false}], answers: {
+        SendSms: [SENT, {status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 840}}],
+    }});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.advance(60);
+    await p.click('sendSms');
+    assert.equal(p.el('sendSmsWait').textContent, '(14:00)');
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.send_wait']);
+    assert.equal(p.shown('backToCode'), true, 'a refused send leaves the earlier code in place');
+    await p.click('backToCode');
+    assert.equal(p.shown('codeStep'), true);
+    assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms']);
+    assert.equal(p.sent('SendSms').length, 2);
+});
+
+test('the way back goes once the code is replaced, its method is lost or it was used', async () => {
+    // Replaced: the Telegram code takes the place of the SMS one.
+    let p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [SENT]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.advance(60);
+    await p.click('sendTelegram');
+    await p.click('otherMethod');
+    await p.click('backToCode');
+    assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_telegram']);
+
+    // Replaced by nothing: the server drops the earlier code before a send that fails.
+    p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [{status: 503, body: {}}]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.advance(60);
+    await p.click('sendTelegram');
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.send_failed']);
+    assert.equal(p.shown('backToCode'), false);
+
+    // Lost: the link stopped offering SMS.
+    p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [SENT], SendTelegram: [{status: 400, body: {}}]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.advance(60);
+    await p.click('sendTelegram');
+    assert.equal(p.sent('Validate').length, 2);
+    assert.equal(p.shown('backToCode'), false);
+
+    // Used: after a verification nothing leads back to the spent code.
+    p = await openPage({validate: [STEP, STEP], answers: {
+        SendSms: [SENT], Verify: [{verified: true, completionToken: PROOF}], Complete: [{status: 400, body: {}}],
+    }});
+    await p.click('sendSms');
+    p.el('code').value = '123456';
+    await p.click('verifyCode');
+    await p.submit('nouveau-mdp', 'nouveau-mdp');
+    await p.settle();
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.verify_again']);
+    assert.equal(p.shown('methods'), true, 'the next check starts from the list');
+    assert.equal(p.shown('codeStep'), false);
+    assert.equal(p.shown('backToCode'), false);
+});
+
+test('an unclear Complete never sends the proof again and asks for a new check', async () => {
+    for (const failure of ['network', {status: 503, body: {}}, {status: 502, body: undefined}, {status: 200, body: undefined}]) {
+        const p = await openPage({validate: [STEP, STEP], answers: {
+            Verify: [{verified: true, completionToken: PROOF}, {verified: true, completionToken: 'second-proof'}],
+            Complete: [failure, MESSAGE],
+        }});
+        await p.click('useTotp');
+        p.el('code').value = '123456';
+        await p.click('verifyCode');
+        await p.submit('nouveau-mdp', 'nouveau-mdp');
+        await p.settle();
+        const label = JSON.stringify(failure);
+        assert.equal(p.sent('Validate').length, 2, `${label}: the link is checked again`);
+        assert.equal(p.shown('form'), false, `${label}: the form waits for a new check`);
+        assert.equal(p.shown('verify'), true);
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.verify_again']);
+        p.el('code').value = '654321';
+        await p.click('verifyCode');
+        await p.submit('nouveau-mdp', 'nouveau-mdp');
+        await p.settle();
+        assert.deepEqual(p.sent('Complete').map(r => r.body.CompletionToken), [PROOF, 'second-proof'], label);
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.success']);
+    }
+});
+
+test('after an unclear Complete a link that needs no check gets the form back, and the retry carries no proof', async () => {
+    const p = await openPage({validate: [STEP, NO_STEP], answers: {
+        Verify: [{verified: true, completionToken: PROOF}],
+        Complete: ['network', MESSAGE],
+    }});
+    await p.click('useTotp');
+    p.el('code').value = '123456';
+    await p.click('verifyCode');
+    await p.submit('nouveau-mdp', 'nouveau-mdp');
+    await p.settle();
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_network']);
+    assert.equal(p.shown('form'), true);
+    await p.submit('nouveau-mdp', 'nouveau-mdp');
+    await p.settle();
+    assert.deepEqual(p.sent('Complete')[1].body, {Token: 'abc123', NewPassword: 'nouveau-mdp'});
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.success']);
+});
+
+test('neither password field keeps the new password once the request is built', async () => {
+    for (const [validate, complete] of [[[NO_STEP], MESSAGE], [[NO_STEP, EXPIRED], {status: 400, body: {}}], [[NO_STEP, NO_STEP], 'network']]) {
+        const p = await openPage({validate, answers: {Complete: [complete]}});
+        p.el('pw1').value = 'nouveau-mdp';
+        p.el('pw2').value = 'nouveau-mdp';
+        p.el('submit').handlers.click();
+        assert.deepEqual([p.el('pw1').value, p.el('pw2').value], ['', ''], `${JSON.stringify(complete)}: emptied as the request is built`);
+        assert.equal(p.sent('Complete')[0].body.NewPassword, 'nouveau-mdp');
+        await p.settle();
+        assert.deepEqual([p.el('pw1').value, p.el('pw2').value], ['', '']);
+    }
+});
+
+test('a typo in the new password keeps both fields for correction', async () => {
+    const p = await openPage();
+    await p.submit('nouveau-mdp', 'nouveau-mdx');
+    await p.settle();
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_mismatch']);
+    assert.deepEqual([p.el('pw1').value, p.el('pw2').value], ['nouveau-mdp', 'nouveau-mdx']);
+    assert.equal(p.sent('Complete').length, 0);
+});
+
+test('a Telegram reset runs to the end with the right method and route on every call', async () => {
+    const p = await openPage({validate: [STEP], answers: {
+        SendTelegram: [SENT],
+        Verify: [{verified: true, completionToken: PROOF}],
+        Complete: [MESSAGE],
+    }});
+    await p.click('sendTelegram');
+    assert.equal(p.el('codeLabel').textContent,
+        french['tfa.pwreset.code_sent_telegram'] + ' ' + french['tfa.pwreset.code_expires'].split('{minutes}').join('5'));
+    p.el('code').value = '135790';
+    await p.click('verifyCode');
+    await p.submit('nouveau-mdp', 'nouveau-mdp');
+    await p.settle();
+    assert.deepEqual(p.calls(), [
+        `GET ${ROUTE}Validate?token=abc123`,
+        `POST ${ROUTE}SendTelegram`,
+        `POST ${ROUTE}Verify`,
+        `POST ${ROUTE}Complete`,
+    ]);
+    assert.deepEqual(p.requests.map(r => r.body), [
+        undefined,
+        {Token: 'abc123'},
+        {Token: 'abc123', Method: 'telegram', Code: '135790'},
+        {Token: 'abc123', NewPassword: 'nouveau-mdp', CompletionToken: PROOF},
+    ]);
+    assert.equal(p.el('msg').textContent, french['tfa.pwreset.success']);
+    assert.equal(p.el('msg').className, 'msg ok');
+});
+
+test('every element the script reaches exists in the markup', () => {
+    const named = [...script.matchAll(/byId\('([^']+)'\)/g)].map(m => m[1]);
+    assert(named.length >= 20, `the check saw ${named.length} names`);
+    for (const id of named) assert(declared.has(id), `#${id} is not in the markup`);
 });

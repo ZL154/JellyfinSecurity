@@ -754,6 +754,8 @@
   "tfa.pwreset.verify": "Verify",
   "tfa.pwreset.resend": "Send a new code",
   "tfa.pwreset.other_method": "Use another method",
+  "tfa.pwreset.back_to_code": "Enter the code we already sent",
+  "tfa.pwreset.error_unexpected": "The answer from the server could not be read. Please try again.",
   "tfa.pwreset.error_check_failed": "Could not check this reset link. Reload the page to try again.",
   "tfa.pwreset.no_method": "This account needs a second check before its password can be reset, but no way to receive a code is available. Contact your administrator.",
   "tfa.pwreset.code_sent_sms": "We sent a 6-digit code by text message.",

@@ -686,6 +686,8 @@
   "tfa.pwreset.verify": "Verificar",
   "tfa.pwreset.resend": "Enviar um novo código",
   "tfa.pwreset.other_method": "Usar outro método",
+  "tfa.pwreset.back_to_code": "Digitar o código já enviado",
+  "tfa.pwreset.error_unexpected": "Não foi possível ler a resposta do servidor. Tente novamente.",
   "tfa.pwreset.error_check_failed": "Não foi possível verificar este link de redefinição. Recarregue a página para tentar novamente.",
   "tfa.pwreset.no_method": "Esta conta precisa de uma segunda verificação antes de redefinir a senha, mas nenhuma forma de receber um código está disponível. Entre em contato com o administrador.",
   "tfa.pwreset.code_sent_sms": "Enviamos um código de 6 dígitos por SMS.",

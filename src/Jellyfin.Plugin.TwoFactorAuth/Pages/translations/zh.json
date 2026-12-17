@@ -686,6 +686,8 @@
   "tfa.pwreset.verify": "验证",
   "tfa.pwreset.resend": "发送新的验证码",
   "tfa.pwreset.other_method": "使用其他方式",
+  "tfa.pwreset.back_to_code": "输入已发送的验证码",
+  "tfa.pwreset.error_unexpected": "无法读取服务器的响应。请重试。",
   "tfa.pwreset.error_check_failed": "无法检查此重置链接。请重新加载页面后重试。",
   "tfa.pwreset.no_method": "此账户在重置密码前需要进行第二步验证，但没有可用的接收验证码的方式。请联系您的管理员。",
   "tfa.pwreset.code_sent_sms": "我们已通过短信发送了 6 位验证码。",

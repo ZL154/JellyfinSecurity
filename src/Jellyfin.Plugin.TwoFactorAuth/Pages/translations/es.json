@@ -686,6 +686,8 @@
   "tfa.pwreset.verify": "Verificar",
   "tfa.pwreset.resend": "Enviar un código nuevo",
   "tfa.pwreset.other_method": "Usar otro método",
+  "tfa.pwreset.back_to_code": "Introducir el código ya enviado",
+  "tfa.pwreset.error_unexpected": "No se pudo leer la respuesta del servidor. Inténtalo de nuevo.",
   "tfa.pwreset.error_check_failed": "No se pudo comprobar este enlace de restablecimiento. Recarga la página para intentarlo de nuevo.",
   "tfa.pwreset.no_method": "Esta cuenta necesita una segunda comprobación antes de restablecer su contraseña, pero no hay ninguna forma disponible de recibir un código. Contacta con tu administrador.",
   "tfa.pwreset.code_sent_sms": "Te enviamos un código de 6 dígitos por SMS.",

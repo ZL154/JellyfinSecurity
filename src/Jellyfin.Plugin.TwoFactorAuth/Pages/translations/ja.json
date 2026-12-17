@@ -686,6 +686,8 @@
   "tfa.pwreset.verify": "確認",
   "tfa.pwreset.resend": "新しいコードを送信",
   "tfa.pwreset.other_method": "別の方法を使用する",
+  "tfa.pwreset.back_to_code": "送信済みのコードを入力する",
+  "tfa.pwreset.error_unexpected": "サーバーの応答を読み取れませんでした。もう一度お試しください。",
   "tfa.pwreset.error_check_failed": "このリセットリンクを確認できませんでした。ページを再読み込みしてもう一度お試しください。",
   "tfa.pwreset.no_method": "このアカウントでは、パスワードをリセットする前に追加の確認が必要ですが、コードを受け取る方法がありません。管理者に連絡してください。",
   "tfa.pwreset.code_sent_sms": "6 桁のコードを SMS で送信しました。",

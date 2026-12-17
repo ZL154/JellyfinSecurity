@@ -743,6 +743,8 @@
   "tfa.pwreset.verify": "Zweryfikuj",
   "tfa.pwreset.resend": "Wyślij nowy kod",
   "tfa.pwreset.other_method": "Użyj innej metody",
+  "tfa.pwreset.back_to_code": "Wpisz już wysłany kod",
+  "tfa.pwreset.error_unexpected": "Nie udało się odczytać odpowiedzi serwera. Spróbuj ponownie.",
   "tfa.pwreset.error_check_failed": "Nie udało się sprawdzić tego linku do resetu. Odśwież stronę, aby spróbować ponownie.",
   "tfa.pwreset.no_method": "To konto wymaga dodatkowej weryfikacji przed zresetowaniem hasła, ale żaden sposób odebrania kodu nie jest dostępny. Skontaktuj się z administratorem.",
   "tfa.pwreset.code_sent_sms": "Wysłaliśmy 6-cyfrowy kod SMS-em.",

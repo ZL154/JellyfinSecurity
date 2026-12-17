@@ -686,6 +686,8 @@
   "tfa.pwreset.verify": "Vérifier",
   "tfa.pwreset.resend": "Envoyer un nouveau code",
   "tfa.pwreset.other_method": "Utiliser une autre méthode",
+  "tfa.pwreset.back_to_code": "Saisir le code déjà envoyé",
+  "tfa.pwreset.error_unexpected": "La réponse du serveur n'a pas pu être lue. Veuillez réessayer.",
   "tfa.pwreset.error_check_failed": "Impossible de vérifier ce lien de réinitialisation. Rechargez la page pour réessayer.",
   "tfa.pwreset.no_method": "Ce compte exige une seconde vérification avant de réinitialiser son mot de passe, mais aucun moyen de recevoir un code n'est disponible. Contactez votre administrateur.",
   "tfa.pwreset.code_sent_sms": "Nous vous avons envoyé un code à 6 chiffres par SMS.",
