@@ -37,6 +37,12 @@ public class UserTwoFactorData
 
     public DateTime? RecoveryPhoneVerifiedAt { get; set; }
 
+    // New identifiers on each enrollment and restore prevent old challenges
+    // from becoming valid again when a destination is reused.
+    public Guid RecoveryPhoneVersion { get; set; }
+
+    public Guid TelegramVersion { get; set; }
+
     public List<TrustedDevice> TrustedDevices { get; set; } = new();
 
     public List<string> RegisteredDeviceIds { get; set; } = new();

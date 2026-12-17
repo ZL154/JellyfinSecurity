@@ -12,6 +12,10 @@ public enum PasswordRecoverySecondChannel
 
 public class UserEmailEntry
 {
+    // Reset links are process-local. Replacing the mailbox invalidates
+    // outstanding links even if the original address is later restored.
+    internal Guid Version { get; set; } = Guid.NewGuid();
+
     [XmlAttribute("userId")]
     public string UserId { get; set; } = string.Empty;
 
@@ -428,7 +432,8 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool SmsGatewayEnabled { get; set; }
 
     /// <summary>Use HTTPS. Plain HTTP exposes credentials, numbers and codes
-    /// on the wire and is restricted to loopback or private IP literals.</summary>
+    /// on the wire. Private targets require AllowPrivateNotificationTargets
+    /// even with TLS. Public targets always require HTTPS.</summary>
     public string SmsGatewayUrl { get; set; } = string.Empty;
 
     public string SmsGatewayMethod { get; set; } = "POST";
@@ -547,15 +552,14 @@ public class PluginConfiguration : BasePluginConfiguration
     // serializes plugin config as XML and XmlSerializer cannot handle Dictionary.
     public List<UserEmailEntry> UserEmails { get; set; } = new();
 
-    public string? GetUserEmail(string userId)
-    {
-        var match = UserEmails.FirstOrDefault(e =>
-            string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
-        return match?.Email;
-    }
+    internal UserEmailEntry? FindUserEmail(string userId)
+        => UserEmails.FirstOrDefault(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
+
+    public string? GetUserEmail(string userId) => FindUserEmail(userId)?.Email;
 
     public void SetUserEmail(string userId, string? email)
     {
+        if (string.Equals(GetUserEmail(userId), email, StringComparison.OrdinalIgnoreCase)) return;
         UserEmails.RemoveAll(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrEmpty(email))
         {
