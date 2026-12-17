@@ -131,6 +131,12 @@ jobs:
         run: node --test tests/passkeys-disabled-setup-page.test.mjs
       - name: Test admin page passkeys switch JavaScript
         run: node --test tests/passkeys-disabled-admin-page.test.mjs
+      - name: Test Setup page recovery phone JavaScript
+        run: node --test tests/recovery-phone-setup-page.test.mjs
+      - name: Test admin page SMS gateway and recovery phone JavaScript
+        run: node --test tests/recovery-sms-admin-page.test.mjs
+      - name: Test password recovery translations
+        run: node --test tests/recovery-translations.test.mjs
 
       - name: Test with coverage
         run: |
