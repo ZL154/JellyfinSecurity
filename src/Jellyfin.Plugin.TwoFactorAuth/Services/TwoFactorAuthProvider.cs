@@ -25,6 +25,48 @@ public class TwoFactorAuthProvider : IAuthenticationProvider
 {
     private static readonly object AcceptedBridgeUser = new();
 
+    // Scoped to the asynchronous user-manager call below. It cannot be set
+    // by a request header or by a concurrent login for the same user.
+    private static readonly AsyncLocal<Guid?> ContactCheck = new();
+
+    internal static async Task<bool> CheckContactPasswordAsync(IUserManager users, Guid userId, string password, string? address)
+    {
+        var user = users.GetUserById(userId);
+        if (user is null || string.IsNullOrEmpty(user.Password) || password.Length is 0 or > 1024) return false;
+        var previous = ContactCheck.Value;
+        try
+        {
+            ContactCheck.Value = userId;
+            var authenticated = await users.AuthenticateUser(user.Username, password, address ?? string.Empty, isUserSession: false)
+                .ConfigureAwait(false);
+            return authenticated?.Id == userId;
+        }
+        catch (Exception)
+        {
+            // Provider failures must neither reveal credentials nor grant access.
+            return false;
+        }
+        finally
+        {
+            ContactCheck.Value = previous;
+        }
+    }
+
+    private Task<ProviderAuthenticationResult> AuthenticateContactAsync(Guid id, string username, string password)
+    {
+        // The plugin also accepts bridge tokens, paired devices and app
+        // passwords for login. Only the account password can prove a change.
+        var user = UserManager.GetUserById(id);
+        var providers = _appHost.GetExports<IAuthenticationProvider>(false).ToList();
+        var index = CodeAfterPasswordMiddleware.PasswordProviderIndex(user?.AuthenticationProviderId,
+            providers.Select(p => (p.GetType().FullName, p.IsEnabled)).ToList());
+        if (user is null || string.IsNullOrEmpty(user.Password) || !string.Equals(user.Username, username, StringComparison.Ordinal)
+            || index < 0 || providers[index] is not IRequiresResolvedUser provider)
+            throw new AuthenticationException("Current password unavailable.");
+
+        return provider.Authenticate(username, password, user);
+    }
+
     internal static bool AcceptedBridgeFor(HttpContext context, Guid userId)
         => context.Items.TryGetValue(AcceptedBridgeUser, out var value) && value is Guid id && id == userId;
 
@@ -88,6 +130,9 @@ public class TwoFactorAuthProvider : IAuthenticationProvider
     /// <inheritdoc />
     public async Task<ProviderAuthenticationResult> Authenticate(string username, string password)
     {
+        if (ContactCheck.Value is Guid id)
+            return await AuthenticateContactAsync(id, username, password).ConfigureAwait(false);
+
         var context = _httpContextAccessor.HttpContext;
         context?.Items.Remove(AcceptedBridgeUser);
         var config = Plugin.Instance?.Configuration;

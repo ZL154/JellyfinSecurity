@@ -137,6 +137,15 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                     .EnsureCanApplyAsync(Configuration, incoming).GetAwaiter().GetResult();
             }
             ConfigSecrets.KeepSaved(incoming, Configuration);
+            // A routine settings save recreates the list. Preserve the link
+            // version only for an unchanged destination on the same account.
+            var previous = before.UserEmails.ToLookup(entry => entry.UserId, StringComparer.OrdinalIgnoreCase);
+            foreach (var mailbox in incoming.UserEmails)
+            {
+                var existing = previous[mailbox.UserId].FirstOrDefault();
+                if (existing != null && string.Equals(existing.Email, mailbox.Email, StringComparison.OrdinalIgnoreCase))
+                    mailbox.Version = existing.Version;
+            }
             RetireLinksOfChangedProviders(incoming);
         }
 

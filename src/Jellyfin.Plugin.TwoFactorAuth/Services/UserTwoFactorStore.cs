@@ -132,12 +132,9 @@ public class UserTwoFactorStore : IDisposable
         {
             if (importing)
             {
-                // Keep the local verification under the same lock as the write.
-                var local = _userCache.TryGetValue(data.UserId, out var cached)
-                    ? cached
-                    : await ReadUserFileAsync(data.UserId).ConfigureAwait(false);
-                data.RecoveryPhone = local.RecoveryPhone;
-                data.RecoveryPhoneVerifiedAt = local.RecoveryPhoneVerifiedAt;
+                // Restore the verified destinations but start fresh enrollments.
+                data.RecoveryPhoneVersion = Guid.NewGuid();
+                data.TelegramVersion = Guid.NewGuid();
             }
 
             await WriteUserFileAsync(data).ConfigureAwait(false);
@@ -210,7 +207,13 @@ public class UserTwoFactorStore : IDisposable
             var data = _userCache.TryGetValue(userId, out var cached)
                 ? CloneUserData(cached)
                 : await ReadUserFileAsync(userId).ConfigureAwait(false);
+            var previousChat = data.TelegramChatId;
+            var previousPhone = data.RecoveryPhone;
+            var verifiedAt = data.RecoveryPhoneVerifiedAt;
             mutator(data);
+            if (previousChat != data.TelegramChatId) data.TelegramVersion = Guid.NewGuid();
+            if (previousPhone != data.RecoveryPhone || verifiedAt != data.RecoveryPhoneVerifiedAt)
+                data.RecoveryPhoneVersion = Guid.NewGuid();
             await WriteUserFileAsync(data).ConfigureAwait(false);
             _userCache[userId] = data;
         }

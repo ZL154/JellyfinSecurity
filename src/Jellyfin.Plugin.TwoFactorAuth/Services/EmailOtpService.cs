@@ -194,6 +194,8 @@ public class EmailOtpService
 
         public string ChatId { get; init; } = string.Empty;
 
+        public Guid Version { get; init; }
+
         public DateTime ExpiresAt { get; init; }
 
         private int _failedAttempts;
@@ -213,7 +215,7 @@ public class EmailOtpService
     /// a user who reads it back controls the chat. Shares the OTP rate limit so
     /// it can't be used to spam a chat. Returns the plaintext (empty when
     /// rate-limited).</summary>
-    public string GenerateTelegramLinkCode(Guid userId, string chatId)
+    public string GenerateTelegramLinkCode(Guid userId, string chatId, Guid version = default)
     {
         CleanupExpired();
         if (!CheckRateLimit(userId))
@@ -227,6 +229,7 @@ public class EmailOtpService
         {
             CodeHash = HashOtp(code),
             ChatId = chatId,
+            Version = version,
             ExpiresAt = DateTime.UtcNow.AddSeconds(300),
         };
         RecordSend(userId, DateTime.UtcNow);
@@ -239,7 +242,11 @@ public class EmailOtpService
     /// The pending link is dropped after <see cref="TelegramLinkMaxAttempts"/>
     /// wrong codes.</summary>
     public string? ConfirmTelegramLinkCode(Guid userId, string code)
+        => ConfirmTelegramLinkCode(userId, code, out _);
+
+    internal string? ConfirmTelegramLinkCode(Guid userId, string code, out Guid version)
     {
+        version = default;
         if (!_telegramLinkCodes.TryGetValue(userId, out var entry)) return null;
         if (DateTime.UtcNow > entry.ExpiresAt)
         {
@@ -259,7 +266,8 @@ public class EmailOtpService
             return null;
         }
 
-        return _telegramLinkCodes.TryRemove(userId, out var confirmed) ? confirmed.ChatId : null;
+        version = entry.Version;
+        return _telegramLinkCodes.TryRemove(new KeyValuePair<Guid, TelegramLinkPending>(userId, entry)) ? entry.ChatId : null;
     }
 
     /// <summary>

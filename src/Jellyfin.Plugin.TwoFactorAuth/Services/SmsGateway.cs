@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,6 +19,8 @@ internal readonly record struct Delivery(int? StatusCode, string? Error = null, 
 /// recovery and administrator tests. Never log a request, URI or remote error.</summary>
 public sealed class SmsGateway : IDisposable
 {
+    private static readonly HttpRequestOptionsKey<IPAddress[]> PinnedAddresses = new("SmsGateway.Addresses");
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolve;
     private readonly HttpClient _client;
     private readonly ILogger<SmsGateway> _logger;
     private readonly TimeProvider _clock;
@@ -29,13 +32,17 @@ public sealed class SmsGateway : IDisposable
             AllowAutoRedirect = false,
             UseCookies = false,
             UseProxy = false,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            // Every dispatch gets a new pin set, even after a policy change.
+            PooledConnectionLifetime = TimeSpan.Zero,
+            ConnectCallback = ConnectAsync,
         }, TimeProvider.System)
     {
     }
 
-    internal SmsGateway(ILogger<SmsGateway> logger, HttpMessageHandler handler, TimeProvider clock)
+    internal SmsGateway(ILogger<SmsGateway> logger, HttpMessageHandler handler, TimeProvider clock,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null)
     {
+        _resolve = resolve ?? Dns.GetHostAddressesAsync;
         _logger = logger;
         _clock = clock;
         _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
@@ -47,21 +54,38 @@ public sealed class SmsGateway : IDisposable
         => value is { Length: >= 3 and <= 16 } && value[0] == '+' && value[1] is >= '1' and <= '9'
             && value.AsSpan(2).IndexOfAnyExceptInRange('0', '9') < 0;
 
-    // Never resolve a hostname to grant the cleartext exception. The address
-    // actually contacted could change between the check and the connection.
-    private static bool Allowed(Uri uri)
+    internal static bool Allowed(IPAddress address, bool https, bool allowPrivate)
     {
-        if (uri.UserInfo.Length != 0 || uri.Fragment.Length != 0) return false;
-        if (uri.Scheme == Uri.UriSchemeHttps) return true;
-        if (uri.Scheme != Uri.UriSchemeHttp) return false;
-        if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
-        if (!IPAddress.TryParse(uri.IdnHost, out var address)) return false;
         if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-        if (IPAddress.IsLoopback(address) || address.IsIPv6UniqueLocal) return true;
-        var bytes = address.GetAddressBytes();
-        return bytes.Length == 4 && (bytes[0] == 10
-            || (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
-            || (bytes[0] == 192 && bytes[1] == 168));
+        if (NotificationService.IsAlwaysBlockedAddress(address) || address.Equals(IPAddress.IPv6Any)) return false;
+        return NotificationService.IsPrivateOrLoopback(address) ? allowPrivate : https;
+    }
+
+    internal static IPAddress? SelectAddress(IPAddress[] resolved, IPAddress[] pinned, bool https, bool allowPrivate)
+        => resolved.FirstOrDefault(ip => pinned.Contains(ip) && Allowed(ip, https, allowPrivate));
+
+    private static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        var request = context.InitialRequestMessage;
+        if (!request.Options.TryGetValue(PinnedAddresses, out var pinned))
+            throw new SocketException((int)SocketError.ConnectionRefused);
+
+        var endpoint = context.DnsEndPoint;
+        var resolved = await Dns.GetHostAddressesAsync(endpoint.Host, cancellationToken).ConfigureAwait(false);
+        var address = SelectAddress(resolved, pinned, request.RequestUri?.Scheme == Uri.UriSchemeHttps,
+            Plugin.Instance?.Configuration.AllowPrivateNotificationTargets == true);
+        if (address is null) throw new SocketException((int)SocketError.ConnectionRefused);
+        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(address, endpoint.Port), cancellationToken).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     // Reserve both budgets together before sending. A timeout may still
@@ -96,7 +120,8 @@ public sealed class SmsGateway : IDisposable
     {
         var invalid = new Delivery(null, "Check the SMS gateway settings.");
         if (!config.SmsGatewayEnabled || !ValidNumber(phone)
-            || !Uri.TryCreate(config.SmsGatewayUrl, UriKind.Absolute, out var uri) || !Allowed(uri)
+            || !Uri.TryCreate(config.SmsGatewayUrl, UriKind.Absolute, out var uri) || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)
             || config.SmsGatewayMethod is not ("POST" or "GET")
             || config.SmsGatewayBodyTemplate is not { } template
             || !template.Contains("{phone}", StringComparison.Ordinal)
@@ -151,9 +176,16 @@ public sealed class SmsGateway : IDisposable
                 request.Headers.Add(name, value);
             }
 
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var addresses = IPAddress.TryParse(uri.IdnHost, out var literal)
+                ? new[] { literal }
+                : await _resolve(uri.IdnHost, timeout.Token).ConfigureAwait(false);
+            if (addresses.Length == 0 || addresses.Any(ip => !Allowed(ip, uri.Scheme == Uri.UriSchemeHttps,
+                config.AllowPrivateNotificationTargets))) return invalid;
+            request.Options.Set(PinnedAddresses, addresses);
             var retry = Reserve(config, phone);
             if (retry > 0) return Delivery.Limited(retry);
-            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (response.IsSuccessStatusCode) return new Delivery((int)response.StatusCode);
             _logger.LogWarning("SMS gateway returned HTTP {Status}", (int)response.StatusCode);
             return new Delivery((int)response.StatusCode, "Gateway rejected the request.");

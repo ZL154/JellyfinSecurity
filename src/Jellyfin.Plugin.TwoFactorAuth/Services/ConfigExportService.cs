@@ -247,14 +247,7 @@ public class ConfigExportService
         var users = await _store.GetAllUsersAsync().ConfigureAwait(false);
         var history = await _score.GetHistoryAsync(365).ConfigureAwait(false);
 
-        // GetAllUsersAsync returns detached copies. A backup cannot confer
-        // proof of control of a phone on the destination server.
-        foreach (var user in users)
-        {
-            user.RecoveryPhone = string.Empty;
-            user.RecoveryPhoneVerifiedAt = null;
-        }
-
+        // Only the encrypted backup preserves verified recovery contacts.
         var payload = new FullExportPayload
         {
             Configuration = DeepCloneViaJson(live), // secrets NOT redacted
@@ -345,6 +338,8 @@ public class ConfigExportService
             catch (System.Text.Json.JsonException ex) { return new ImportResult(false, $"Payload malformed: {ex.Message}"); }
             if (plain is null) return new ImportResult(false, "Payload was null");
 
+            plain.Configuration.SmsGatewayEnabled = false;
+            warnings.Add("SMS gateway disabled. Review its address and credentials before enabling it.");
             var (refusal, retired) = await ApplyConfiguration(plain.Configuration).ConfigureAwait(false);
             if (refusal is not null) return refusal;
             if (retired > 0)

@@ -38,9 +38,12 @@ public sealed class RecoveryChannels
     private readonly ConcurrentDictionary<Guid, PendingPhone> _pending = new();
     private readonly RateLimiter _links = new();
 
-    private sealed class PendingPhone(string phone, DeliveryCode code, DateTimeOffset expires)
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _chatSends = new(StringComparer.Ordinal);
+
+    private sealed class PendingPhone(string phone, DeliveryCode code, DateTimeOffset expires, Guid version)
     {
         internal string Phone { get; } = phone;
+        internal Guid Version { get; } = version;
         internal DeliveryCode Code { get; } = code;
         internal DateTimeOffset Expires { get; } = expires;
         internal bool Delivered { get; set; }
@@ -88,7 +91,8 @@ public sealed class RecoveryChannels
 
         var code = DeliveryCode.Generate();
         var expires = Now.AddMinutes(Minutes(config));
-        var pending = new PendingPhone(phone, new DeliveryCode(code, expires), expires);
+        var user = await ReadAsync(id).ConfigureAwait(false);
+        var pending = new PendingPhone(phone, new DeliveryCode(code, expires), expires, user.RecoveryPhoneVersion);
         _pending[id] = pending;
         var result = await _sms.SendAsync(config, phone, code).ConfigureAwait(false);
         // A clear or a newer link during the HTTP request wins.
@@ -123,6 +127,8 @@ public sealed class RecoveryChannels
         await _store.MutateAsync(id, user =>
         {
             if (!_pending.TryRemove(new KeyValuePair<Guid, PendingPhone>(id, pending)) || pending.Expires <= Now) return;
+            if (user.RecoveryPhoneVersion != pending.Version) return;
+            user.RecoveryPhoneVersion = Guid.NewGuid();
             user.RecoveryPhone = pending.Phone;
             user.RecoveryPhoneVerifiedAt = Now.UtcDateTime;
             accepted = true;
@@ -133,13 +139,50 @@ public sealed class RecoveryChannels
     internal Task ClearAsync(Guid id) => _store.MutateAsync(id, user =>
     {
         _pending.TryRemove(id, out _);
+        user.RecoveryPhoneVersion = Guid.NewGuid();
         user.RecoveryPhone = string.Empty;
         user.RecoveryPhoneVerifiedAt = null;
     });
 
+    // A confirmed private Telegram chat has a positive, stable user ID.
+    // Groups, channels and public handles remain ineligible for recovery.
+    internal static bool IsPrivateChat(string? chat)
+        => chat is { Length: > 0 and <= 16 } && chat[0] != '0'
+            && long.TryParse(chat, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
+            && id is > 0 and < (1L << 52) && id.ToString(CultureInfo.InvariantCulture) == chat;
+
+    private int ReserveChat(string chat, int cooldown)
+    {
+        lock (_chatSends)
+        {
+            var now = Now;
+            var cutoff = now.AddDays(-1);
+            foreach (var pair in _chatSends)
+            {
+                while (pair.Value.TryPeek(out var sent) && sent <= cutoff) pair.Value.Dequeue();
+                if (pair.Value.Count == 0) _chatSends.Remove(pair.Key);
+            }
+
+            if (!_chatSends.TryGetValue(chat, out var sends))
+            {
+                sends = new Queue<DateTimeOffset>();
+                _chatSends.Add(chat, sends);
+            }
+
+            if (sends.Count >= 10) return (int)Math.Ceiling((sends.Peek().AddDays(1) - now).TotalSeconds);
+            if (sends.Count > 0 && sends.Last().AddSeconds(cooldown) > now)
+                return (int)Math.Ceiling((sends.Last().AddSeconds(cooldown) - now).TotalSeconds);
+            sends.Enqueue(now);
+            return 0;
+        }
+    }
+
     internal async Task<Delivery> SendAsync(PluginConfiguration config, UserTwoFactorData user, string method, string code)
     {
         if (method == "sms") return await _sms.SendAsync(config, user.RecoveryPhone, code).ConfigureAwait(false);
+        if (method != "telegram" || !IsPrivateChat(user.TelegramChatId)) return new Delivery(null);
+        var retry = ReserveChat(user.TelegramChatId, Cooldown(config));
+        if (retry > 0) return Delivery.Limited(retry);
         var text = FormattableString.Invariant($"Jellyfin password reset code: {code}. Expires in {Minutes(config)} minutes.");
         var result = await _telegram(user.TelegramChatId, text).ConfigureAwait(false);
         return new Delivery(result.Sent ? 200 : null);

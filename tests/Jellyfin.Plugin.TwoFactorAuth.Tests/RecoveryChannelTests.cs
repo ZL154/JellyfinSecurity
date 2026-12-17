@@ -24,7 +24,7 @@ using Xunit;
 namespace Jellyfin.Plugin.TwoFactorAuth.Tests;
 
 [Collection("Password reset")]
-public sealed class RecoveryChannelTests : IDisposable
+public sealed partial class RecoveryChannelTests : IDisposable
 {
     private const string Number = "+15550100021";
     private const string Other = "+15550100043";
@@ -42,6 +42,7 @@ public sealed class RecoveryChannelTests : IDisposable
     private readonly UserTwoFactorStore _store;
     private readonly TotpService _totp;
     private readonly SmsGateway _gateway;
+    private readonly ILogger<PasswordResetService> _resetLog = Substitute.For<ILogger<PasswordResetService>>();
     private readonly PasswordResetService _reset;
     private readonly TwoFactorAuthController _api;
     private readonly ConfigExportService _export;
@@ -66,14 +67,15 @@ public sealed class RecoveryChannelTests : IDisposable
         _store = new UserTwoFactorStore(paths, Substitute.For<IServiceProvider>());
         _totp = new TotpService(paths, NullLogger<TotpService>.Instance);
         var email = new EmailOtpService(NullLogger<EmailOtpService>.Instance, () => _config);
-        _gateway = new SmsGateway(_logger, _handler, _clock);
+        _gateway = new SmsGateway(_logger, _handler, _clock,
+            (_, _) => Task.FromResult(new[] { IPAddress.Parse("192.0.2.1") }));
         var channels = new RecoveryChannels(_store, _totp, _gateway, (chat, text) =>
         {
             _chat = chat;
             _telegram = text;
             return Task.FromResult((true, (string?)null));
         }, _clock);
-        _reset = new PasswordResetService(_users, _sessions, email, NullLogger<PasswordResetService>.Instance, channels);
+        _reset = new PasswordResetService(_users, _sessions, email, _resetLog, channels);
         _services = new ServiceCollection().AddSingleton(_reset).AddSingleton(channels).BuildServiceProvider();
         var score = new SecurityScoreService(_store, null!, _users, paths, NullLogger<SecurityScoreService>.Instance);
         _export = new ConfigExportService(_store, score, NullLogger<ConfigExportService>.Instance, () => _config);
@@ -109,8 +111,15 @@ public sealed class RecoveryChannelTests : IDisposable
     private Task<IActionResult> Send(string token) => _api.SendResetSms(new() { Token = token });
     private Task<IActionResult> Verify(string token, string method, string code)
         => _api.VerifyResetCode(new() { Token = token, Method = method, Code = code });
-    private Task<IActionResult> Complete(string token)
-        => _api.CompletePasswordReset(new() { Token = token, NewPassword = "changed" });
+    private Task<IActionResult> Complete(string token, string? grant = null)
+        => _api.CompletePasswordReset(new() { Token = token, NewPassword = "changed", CompletionToken = grant });
+
+    private async Task<string> Grant(string token, string method, string code)
+    {
+        var response = Body(await Verify(token, method, code));
+        Assert.True(response.GetProperty("verified").GetBoolean());
+        return response.GetProperty("completionToken").GetString()!;
+    }
 
     [Theory]
     [InlineData(PasswordRecoverySecondChannel.Off, true, false)]
@@ -145,12 +154,12 @@ public sealed class RecoveryChannelTests : IDisposable
         Assert.Equal(400, Status(await Verify(Token(), "sms", code)));
         Assert.Equal(400, Status(await Verify(token, "telegram", code)));
         Assert.Equal(400, Status(await Verify(token, "email", code)));
-        Assert.Equal(200, Status(await Verify(token, "sms", code)));
+        var grant = await Grant(token, "sms", code);
         Assert.Equal(400, Status(await Verify(token, "sms", code)));
-        Assert.True(Body(await _api.ValidatePasswordResetToken(token)).GetProperty("secondChannelPassed").GetBoolean());
+        Assert.False(Body(await _api.ValidatePasswordResetToken(token)).TryGetProperty("secondChannelPassed", out _));
         var before = JsonSerializer.Serialize(await _store.GetUserDataAsync(_user.Id));
-        Assert.Equal(200, Status(await Complete(token)));
-        Assert.Equal(400, Status(await Complete(token)));
+        Assert.Equal(200, Status(await Complete(token, grant)));
+        Assert.Equal(400, Status(await Complete(token, grant)));
         Assert.Equal(before, JsonSerializer.Serialize(await _store.GetUserDataAsync(_user.Id)));
         await _sessions.Received(1).RevokeUserTokens(_user.Id, null!);
     }
@@ -169,8 +178,8 @@ public sealed class RecoveryChannelTests : IDisposable
         _clock.Advance(60);
         Assert.Equal(200, Status(await _api.SendResetTelegram(new() { Token = token })));
         Assert.Equal("4242", _chat);
-        Assert.Equal(200, Status(await Verify(token, "telegram", Regex.Match(_telegram!, "[0-9]{6}").Value)));
-        Assert.Equal(200, Status(await Complete(token)));
+        var grant = await Grant(token, "telegram", Regex.Match(_telegram!, "[0-9]{6}").Value);
+        Assert.Equal(200, Status(await Complete(token, grant)));
     }
 
     [Fact]
@@ -237,11 +246,11 @@ public sealed class RecoveryChannelTests : IDisposable
         var token = Token();
         Assert.True(Body(await _api.ValidatePasswordResetToken(token)).GetProperty("totp").GetBoolean());
         var code = new Totp(key).ComputeTotp();
-        Assert.Equal(200, Status(await Verify(token, "totp", code)));
+        var grant = await Grant(token, "totp", code);
         Assert.True((await _store.GetUserDataAsync(_user.Id)).LastUsedTotpStep > 0);
         _totp.ResetReplayCache(_user.Id.ToString());
         Assert.Equal(400, Status(await Verify(Token(), "totp", code)));
-        Assert.Equal(200, Status(await Complete(token)));
+        Assert.Equal(200, Status(await Complete(token, grant)));
     }
 
     [Fact]
@@ -267,6 +276,7 @@ public sealed class RecoveryChannelTests : IDisposable
     [Fact]
     public async Task Admin_actions_require_step_up_and_clearing_cancels_pending_verification()
     {
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
         await _api.LinkPhone(new() { Phone = Number });
         _config.StepUpLevel = StepUpLevel.AllConfigChanges;
         Assert.Equal(403, Status(await _api.TestSms(new() { Phone = Number })));
@@ -279,6 +289,7 @@ public sealed class RecoveryChannelTests : IDisposable
     [Fact]
     public async Task Rolling_quotas_cover_all_sms_including_failures()
     {
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
         _config.SmsPerPhonePerDay = 1;
         _config.SmsGlobalPerDay = 2;
         _handler.Status = HttpStatusCode.BadGateway;
@@ -309,7 +320,7 @@ public sealed class RecoveryChannelTests : IDisposable
     }
 
     [Fact]
-    public async Task Headers_round_trip_and_no_export_includes_a_full_phone()
+    public async Task Headers_round_trip_and_only_encrypted_backup_includes_a_full_phone()
     {
         await EnrollAsync();
         var copy = ConfigSecrets.Redact(_config);
@@ -320,7 +331,11 @@ public sealed class RecoveryChannelTests : IDisposable
         Assert.DoesNotContain("synthetic-value", plain);
         var full = await _export.BuildFullExportAsync("test passphrase");
         var json = ConfigExportService.DecryptPayloadForTest((string)full.Payload!, "test passphrase");
-        Assert.DoesNotContain(Number[1..], json);
+        Assert.DoesNotContain(Number[1..], plain);
+        var restored = JsonSerializer.Deserialize<FullExportPayload>(json)!;
+        var saved = Assert.Single(restored.Users);
+        Assert.Equal(Number, saved.RecoveryPhone);
+        Assert.Equal((await _store.GetUserDataAsync(_user.Id)).RecoveryPhoneVersion, saved.RecoveryPhoneVersion);
         var users = new UserExportService(_store, _users);
         foreach (var value in new[] { await users.BuildSummaryAsync(_user.Id), await users.BuildExportAsync(_user.Id) })
         {
@@ -343,6 +358,7 @@ public sealed class RecoveryChannelTests : IDisposable
     [InlineData("ftp://127.0.0.1", 502)]
     public async Task Plaintext_requires_a_private_or_loopback_address(string url, int expected)
     {
+        _config.AllowPrivateNotificationTargets = true;
         _config.SmsGatewayUrl = url;
         Assert.Equal(expected, Status(await _api.TestSms(new() { Phone = Number })));
         Assert.Equal(expected == 200 ? 1 : 0, _handler.Calls);
@@ -384,6 +400,7 @@ public sealed class RecoveryChannelTests : IDisposable
     [Fact]
     public async Task A_new_phone_cannot_replace_an_existing_one_without_confirmation()
     {
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
         await EnrollAsync();
         Assert.Equal(200, Status(await _api.LinkPhone(new() { Phone = Other })));
         var before = Body(await _api.GetMyPhone());
@@ -399,21 +416,21 @@ public sealed class RecoveryChannelTests : IDisposable
     }
 
     [Fact]
-    public async Task A_phone_import_neither_replaces_nor_creates_local_verification()
+    public async Task A_full_import_rotates_both_enrollments_and_invalidates_existing_proof()
     {
         await EnrollAsync();
-        var record = new UserTwoFactorData
-        {
-            UserId = _user.Id, RecoveryPhone = Other, RecoveryPhoneVerifiedAt = DateTime.UtcNow,
-            TelegramChatId = "4242",
-        };
+        await _store.MutateAsync(_user.Id, data => data.TelegramChatId = "4242");
+        var record = await _store.GetUserDataAsync(_user.Id);
+        var oldPhone = record.RecoveryPhoneVersion;
+        var oldChat = record.TelegramVersion;
+        var token = Token();
+        await Send(token);
+        var grant = await Grant(token, "sms", _handler.Code);
         await _store.ImportUserDataAsync(record);
         var data = await _store.GetUserDataAsync(_user.Id);
-        Assert.Equal(Number, data.RecoveryPhone);
-        Assert.Equal("4242", data.TelegramChatId);
-        record.UserId = Guid.NewGuid();
-        await _store.ImportUserDataAsync(record);
-        Assert.Null((await _store.GetUserDataAsync(record.UserId)).RecoveryPhoneVerifiedAt);
+        Assert.NotEqual(oldPhone, data.RecoveryPhoneVersion);
+        Assert.NotEqual(oldChat, data.TelegramVersion);
+        Assert.Equal(400, Status(await Complete(token, grant)));
     }
 
     [Fact]
@@ -423,10 +440,10 @@ public sealed class RecoveryChannelTests : IDisposable
         var token = Token();
         _clock.Advance(1790);
         Assert.Equal(200, Status(await Send(token)));
-        Assert.Equal(200, Status(await Verify(token, "sms", _handler.Code)));
+        var grant = await Grant(token, "sms", _handler.Code);
         _clock.Advance(10);
         Assert.False(Body(await _api.ValidatePasswordResetToken(token)).GetProperty("valid").GetBoolean());
-        Assert.Equal(400, Status(await Complete(token)));
+        Assert.Equal(400, Status(await Complete(token, grant)));
     }
 
     [Fact]
@@ -448,9 +465,9 @@ public sealed class RecoveryChannelTests : IDisposable
         await EnrollAsync();
         var token = Token();
         await Send(token);
-        Assert.Equal(200, Status(await Verify(token, "sms", _handler.Code)));
+        var grant = await Grant(token, "sms", _handler.Code);
         Assert.Equal(200, Status(await _api.ClearRecoveryPhone(_user.Id)));
-        Assert.Equal(400, Status(await Complete(token)));
+        Assert.Equal(400, Status(await Complete(token, grant)));
     }
 
     [Fact]

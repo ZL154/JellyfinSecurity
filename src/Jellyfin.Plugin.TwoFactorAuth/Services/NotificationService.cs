@@ -1038,7 +1038,7 @@ public class NotificationService
         }
     }
 
-    private static bool IsPrivateOrLoopback(System.Net.IPAddress a)
+    internal static bool IsPrivateOrLoopback(System.Net.IPAddress a)
     {
         if (System.Net.IPAddress.IsLoopback(a)) return true;
         if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
@@ -1078,7 +1078,7 @@ public class NotificationService
     /// 0.0.0.0/8 "this host" range. These have no legitimate self-hosted-ntfy
     /// use and are the highest-value SSRF targets, so opting into private LAN
     /// delivery never unlocks them.</summary>
-    private static bool IsAlwaysBlockedAddress(System.Net.IPAddress a)
+    internal static bool IsAlwaysBlockedAddress(System.Net.IPAddress a)
     {
         if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
         {
