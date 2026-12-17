@@ -111,9 +111,12 @@ public class ConfigExportService
                 redacted.Add($"OidcProviders[{i}].ClientSecret");
             }
         }
-        // [#268] The extra webhook headers are where a receiver's credential
-        // goes (Authorization: Bearer ..., X-Api-Key: ...), and the admin page
-        // no longer reads their values back either.
+        // Custom SMS and webhook headers can contain provider credentials.
+        if (redactedCfg.SmsGatewayHeaders is { Length: > 0 })
+        {
+            redactedCfg.SmsGatewayHeaders = Array.Empty<string>();
+            redacted.Add(nameof(PluginConfiguration.SmsGatewayHeaders));
+        }
         if (redactedCfg.WebhookHeaders is { Length: > 0 })
         {
             redactedCfg.WebhookHeaders = System.Array.Empty<string>();
@@ -244,6 +247,14 @@ public class ConfigExportService
         var users = await _store.GetAllUsersAsync().ConfigureAwait(false);
         var history = await _score.GetHistoryAsync(365).ConfigureAwait(false);
 
+        // GetAllUsersAsync returns detached copies. A backup cannot confer
+        // proof of control of a phone on the destination server.
+        foreach (var user in users)
+        {
+            user.RecoveryPhone = string.Empty;
+            user.RecoveryPhoneVerifiedAt = null;
+        }
+
         var payload = new FullExportPayload
         {
             Configuration = DeepCloneViaJson(live), // secrets NOT redacted
@@ -315,7 +326,7 @@ public class ConfigExportService
             {
                 foreach (var u in full.Users)
                 {
-                    await _store.SaveUserDataAsync(u).ConfigureAwait(false);
+                    await _store.ImportUserDataAsync(u).ConfigureAwait(false);
                 }
                 warnings.Add($"Imported {full.Users.Count} user record(s) — admin re-verification recommended");
             }

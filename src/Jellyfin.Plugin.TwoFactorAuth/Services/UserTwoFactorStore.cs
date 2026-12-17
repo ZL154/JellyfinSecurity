@@ -120,12 +120,26 @@ public class UserTwoFactorStore : IDisposable
         }
     }
 
-    public async Task SaveUserDataAsync(UserTwoFactorData data)
+    public Task SaveUserDataAsync(UserTwoFactorData data) => SaveAsync(data, importing: false);
+
+    internal Task ImportUserDataAsync(UserTwoFactorData data) => SaveAsync(data, importing: true);
+
+    private async Task SaveAsync(UserTwoFactorData data, bool importing)
     {
         var sem = GetUserLock(data.UserId);
         await sem.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (importing)
+            {
+                // Keep the local verification under the same lock as the write.
+                var local = _userCache.TryGetValue(data.UserId, out var cached)
+                    ? cached
+                    : await ReadUserFileAsync(data.UserId).ConfigureAwait(false);
+                data.RecoveryPhone = local.RecoveryPhone;
+                data.RecoveryPhoneVerifiedAt = local.RecoveryPhoneVerifiedAt;
+            }
+
             await WriteUserFileAsync(data).ConfigureAwait(false);
             // Cache stores its own clone so the caller can keep mutating.
             _userCache[data.UserId] = CloneUserData(data);

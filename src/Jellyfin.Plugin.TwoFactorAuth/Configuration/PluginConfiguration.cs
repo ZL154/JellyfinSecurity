@@ -3,6 +3,13 @@ using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Configuration;
 
+public enum PasswordRecoverySecondChannel
+{
+    Off,
+    WhenAvailable,
+    Required,
+}
+
 public class UserEmailEntry
 {
     [XmlAttribute("userId")]
@@ -410,6 +417,38 @@ public class PluginConfiguration : BasePluginConfiguration
     /// shows a "Forgot password?" link that emails a one-time, expiring reset
     /// link. Default false.</summary>
     public bool EnablePasswordRecovery { get; set; } = false;
+
+    /// <summary>Applies only to emailed reset links, never to sign-in.</summary>
+    public PasswordRecoverySecondChannel PasswordRecoverySecondChannel { get; set; }
+
+    public int RecoveryCodeTtlMinutes { get; set; } = 5;
+
+    public int RecoveryResendSeconds { get; set; } = 60;
+
+    public bool SmsGatewayEnabled { get; set; }
+
+    /// <summary>Use HTTPS. Plain HTTP exposes credentials, numbers and codes
+    /// on the wire and is restricted to loopback or private IP literals.</summary>
+    public string SmsGatewayUrl { get; set; } = string.Empty;
+
+    public string SmsGatewayMethod { get; set; } = "POST";
+
+    /// <summary>One "Name: value" per entry. Store credentials only here.</summary>
+    public string[] SmsGatewayHeaders { get; set; } = Array.Empty<string>();
+
+    /// <summary>Put {phone} and {message} inside quoted JSON strings, or use
+    /// form fields for form POST and GET. Values are escaped before insertion.</summary>
+    public string SmsGatewayBodyTemplate { get; set; } = "{\"phone\":\"{phone}\",\"message\":\"{message}\"}";
+
+    public string SmsGatewayContentType { get; set; } = "application/json";
+
+    public string SmsMessageTemplate { get; set; } = "{server} verification code: {code}. Expires in {minutes} minutes.";
+
+    public int SmsPerPhonePerDay { get; set; } = 5;
+
+    public int SmsGlobalPerDay { get; set; } = 100;
+
+    public int SmsPerResetToken { get; set; } = 3;
 
     /// <summary>[v2.5.12] (issue #80, ZEROX7): when the plugin's own email
     /// password recovery is enabled, also hide Jellyfin's built-in "Forgot

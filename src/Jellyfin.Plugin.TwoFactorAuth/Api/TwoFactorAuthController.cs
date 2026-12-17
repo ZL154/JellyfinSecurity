@@ -22,6 +22,7 @@ using MediaBrowser.Model.Branding;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Api;
@@ -5306,11 +5307,147 @@ public class TwoFactorAuthController : ControllerBase
 
     [HttpGet("PasswordReset/Validate")]
     [AllowAnonymous]
-    public IActionResult ValidatePasswordResetToken([FromQuery] string? token)
+    public async Task<IActionResult> ValidatePasswordResetToken([FromQuery] string? token)
     {
         var svc = ResolvePasswordResetService(HttpContext);
         Response.Headers["Cache-Control"] = "no-store";
-        return Ok(new { valid = svc is not null && svc.ValidateToken(token) });
+        var state = svc is null ? null : await svc.DescribeAsync(token).ConfigureAwait(false);
+        return Ok(new
+        {
+            valid = state.HasValue,
+            secondChannelRequired = state?.Required ?? false,
+            secondChannelPassed = state?.Passed ?? false,
+            sms = state?.Sms ?? false,
+            telegram = state?.Telegram ?? false,
+            totp = state?.Totp ?? false,
+        });
+    }
+
+    public sealed class ResetCodeRequest
+    {
+        public string? Token { get; set; }
+        public string? Method { get; set; }
+        public string? Code { get; set; }
+    }
+
+    [HttpPost("PasswordReset/SendSms")]
+    [AllowAnonymous]
+    public Task<IActionResult> SendResetSms([FromBody] ResetCodeRequest request)
+        => SendResetCodeAsync(request.Token, "sms");
+
+    [HttpPost("PasswordReset/SendTelegram")]
+    [AllowAnonymous]
+    public Task<IActionResult> SendResetTelegram([FromBody] ResetCodeRequest request)
+        => SendResetCodeAsync(request.Token, "telegram");
+
+    private async Task<IActionResult> SendResetCodeAsync(string? token, string method)
+    {
+        var svc = ResolvePasswordResetService(HttpContext);
+        if (svc is null) return StatusCode(503, new { message = "Password recovery is unavailable." });
+        var result = await svc.SendAsync(token, method).ConfigureAwait(false);
+        return result.HasValue ? DeliveryResult(result.Value) : BadRequest(new { message = "Invalid link or method." });
+    }
+
+    [HttpPost("PasswordReset/Verify")]
+    [AllowAnonymous]
+    public async Task<IActionResult> VerifyResetCode([FromBody] ResetCodeRequest request)
+    {
+        var svc = ResolvePasswordResetService(HttpContext);
+        if (svc is null || !await svc.VerifyAsync(request.Token, request.Method, request.Code).ConfigureAwait(false))
+            return BadRequest(new { message = "Invalid or expired code or link." });
+        return Ok(new { verified = true });
+    }
+
+    private IActionResult DeliveryResult(Delivery result)
+    {
+        if (result.RetryAfterSeconds > 0)
+            return StatusCode(429, new { message = "Send limit reached.", retryAfterSeconds = result.RetryAfterSeconds });
+        if (!result.Sent) return StatusCode(503, new { message = "Unable to send a verification code." });
+        var config = Plugin.Instance!.Configuration;
+        return Ok(new { sent = true, expiresInMinutes = RecoveryChannels.Minutes(config), resendAfterSeconds = RecoveryChannels.Cooldown(config) });
+    }
+
+    public sealed class PhoneRequest
+    {
+        public string? Phone { get; set; }
+        public string? Code { get; set; }
+        public string? StepUpToken { get; set; }
+    }
+
+    private RecoveryChannels Channels => HttpContext.RequestServices.GetRequiredService<RecoveryChannels>();
+
+    [HttpGet("Phone")]
+    [Authorize]
+    public async Task<IActionResult> GetMyPhone()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        var data = await _store.GetUserDataAsync(GetCurrentUserId()).ConfigureAwait(false);
+        return Ok(new
+        {
+            verified = RecoveryChannels.HasPhone(data),
+            phoneMasked = RecoveryChannels.Mask(data),
+            smsEnabled = Plugin.Instance?.Configuration.SmsGatewayEnabled == true,
+        });
+    }
+
+    [HttpPost("Phone/Link")]
+    [Authorize]
+    public async Task<IActionResult> LinkPhone([FromBody] PhoneRequest request)
+    {
+        if (!SmsGateway.ValidNumber(request.Phone)) return BadRequest(new { message = "Enter an E.164 phone number." });
+        var id = GetCurrentUserId();
+        var guard = await EnforceSelfServiceStepUpAsync(id, request.Code, request.StepUpToken).ConfigureAwait(false);
+        if (guard is not null) return guard;
+        var config = Plugin.Instance?.Configuration;
+        if (config is null || !config.SmsGatewayEnabled) return StatusCode(503, new { message = "SMS is unavailable." });
+        return DeliveryResult(await Channels.LinkAsync(id, config, request.Phone!).ConfigureAwait(false));
+    }
+
+    [HttpPost("Phone/Confirm")]
+    [Authorize]
+    public async Task<IActionResult> ConfirmPhone([FromBody] PhoneRequest request)
+    {
+        // Link consumed the step-up token. Only a pending challenge created
+        // there can supply the number, never the confirmation request.
+        if (!await Channels.ConfirmAsync(GetCurrentUserId(), request.Code).ConfigureAwait(false))
+            return BadRequest(new { message = "Invalid or expired verification code." });
+        return Ok(new { verified = true });
+    }
+
+    [HttpPost("Phone/Remove")]
+    [Authorize]
+    public async Task<IActionResult> RemovePhone([FromBody] PhoneRequest request)
+    {
+        var id = GetCurrentUserId();
+        var guard = await EnforceSelfServiceStepUpAsync(id, request.Code, request.StepUpToken).ConfigureAwait(false);
+        if (guard is not null) return guard;
+        await Channels.ClearAsync(id).ConfigureAwait(false);
+        return Ok(new { removed = true });
+    }
+
+    [HttpDelete("Users/{userId:guid}/Phone")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> ClearRecoveryPhone([FromRoute] Guid userId)
+    {
+        var guard = StepUpGuard(StepUpAction.ResetOtherUser2fa);
+        if (guard is not null) return guard;
+        if (userId == Guid.Empty || _userManager.GetUserById(userId) is null) return NotFound(new { message = "Unknown user." });
+        await Channels.ClearAsync(userId).ConfigureAwait(false);
+        return Ok(new { removed = true });
+    }
+
+    [HttpPost("Sms/Test")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> TestSms([FromBody] PhoneRequest request)
+    {
+        var guard = StepUpGuard(StepUpAction.ConfigChange);
+        if (guard is not null) return guard;
+        if (!SmsGateway.ValidNumber(request.Phone)) return BadRequest(new { message = "Enter an E.164 phone number." });
+        var config = Plugin.Instance?.Configuration;
+        if (config is null || !config.SmsGatewayEnabled) return StatusCode(503, new { message = "SMS is unavailable." });
+        var result = await Channels.TestAsync(config, request.Phone!).ConfigureAwait(false);
+        if (result.RetryAfterSeconds > 0) return DeliveryResult(result);
+        return StatusCode(result.Sent ? 200 : 502, new { sent = result.Sent, statusCode = result.StatusCode, error = result.Error });
     }
 
     [HttpGet("PasswordReset")]

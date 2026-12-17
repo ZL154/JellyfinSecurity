@@ -68,6 +68,8 @@ internal static class ConfigSecrets
         }
 
         copy.WebhookHeaders = (copy.WebhookHeaders ?? Array.Empty<string>()).Select(MaskHeader).ToArray();
+        copy.SmsGatewayHeaders = (copy.SmsGatewayHeaders ?? Array.Empty<string>())
+            .Where(line => TrySplitHeader(line, out _, out _)).Select(MaskHeader).ToArray();
         return copy;
     }
 
@@ -100,6 +102,7 @@ internal static class ConfigSecrets
             provider.ClientSecret = saved?.ClientSecret ?? string.Empty;
         }
 
+        incoming.SmsGatewayHeaders = RestoreHeaders(incoming.SmsGatewayHeaders, stored.SmsGatewayHeaders);
         incoming.WebhookHeaders = RestoreHeaders(incoming.WebhookHeaders, stored.WebhookHeaders);
     }
 

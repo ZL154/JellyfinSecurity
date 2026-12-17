@@ -43,6 +43,7 @@ public class UserExportService
         return new
         {
             userId = userId.ToString("D"),
+            phoneMasked = RecoveryChannels.Mask(data),
             devices = new
             {
                 trusted = data.TrustedDevices
@@ -90,6 +91,7 @@ public class UserExportService
             schemaVersion = 1,
             exportedAt = DateTime.UtcNow,
             userId = userId.ToString("D"),
+            phoneMasked = RecoveryChannels.Mask(data),
             username = user?.Username ?? string.Empty,
             email,
             twoFactor = new

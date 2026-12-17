@@ -323,7 +323,7 @@ public class NotificationService
 
                 var raw = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                 var error = DescribeTelegramFailure((int)response.StatusCode, raw, token);
-                _logger.LogWarning("[2FA] Telegram direct send failed: {Error}", error);
+                _logger.LogWarning("[2FA] Telegram direct send failed with HTTP {Status}", (int)response.StatusCode);
                 return (false, error);
             }
             finally
