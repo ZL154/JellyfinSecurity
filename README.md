@@ -117,6 +117,7 @@ visible trust signals is treated as a high-priority bug.
 - [OIDC private / VPN / LAN endpoints (v2.5.7)](#-oidc-private--vpn--lan-endpoints-v257)
 - [Verified-token persistence (v2.5.7)](#-verified-token-persistence-v257)
 - [SMTP setup (email OTP)](#-smtp-setup-email-otp)
+- [Password recovery (#374)](#-password-recovery-374)
 - [Recovery — locked out](#-recovery--locked-out)
 - [Troubleshooting](#%EF%B8%8F-troubleshooting)
 - [Architecture](#-architecture)
@@ -158,6 +159,7 @@ Organized by capability. Per-version history lives in the [Changelog](#-changelo
 - **Email OTP fallback** via configurable SMTP — 8-digit codes expire in 5 minutes and are single-use.
 - **Per-device trust** via a signed HTTP-only cookie (HMAC-SHA256, 30-day expiry, `SameSite=Strict`).
 - **Account-aware challenges** show the username being verified before a TOTP, recovery, email, or passkey response is submitted.
+- **Password reset by email with an optional second check** (#374): the emailed link can also require a code sent by text message through any HTTP SMS gateway, by Telegram, or from the authenticator app ([details](#-password-recovery-374)).
 
 ### SSO / OIDC sign-in
 - **Any OIDC identity provider** — Google, Microsoft/Entra, Apple, Authelia, Authentik, Keycloak, PocketID, Cloudflare Access, or any OIDC-compliant IdP, with PKCE and full id_token signature validation.
@@ -506,6 +508,7 @@ Per-user 2FA status: TOTP on/off, trusted device count, recovery codes remaining
 - **Set per-user email** — for email OTP delivery (admin sets these manually)
 - **Toggle 2FA on/off** — disabling wipes all 2FA state for that user (secret, codes, devices)
 - **Require password setup** *(v2.5.16, #104, andrewdunndev)* — flags the user to set a new local Jellyfin password on their next OIDC sign-in (SMTP-less local-password recovery). Their existing password stays valid until they complete setup. Step-up gated, like other privileged user actions.
+- **Recovery phone** *(#374)*: the user's details show the masked number that [password recovery](#-password-recovery-374) texts, with **Remove phone**. Step-up gated.
 
 ### Trusted Devices
 Every trusted device across all users with last-used time and expiry. Revoke any to force 2FA on that browser's next login.
@@ -519,7 +522,7 @@ Paginated, filterable login attempt history. Tracks success, failures, lockouts,
 ### Settings
 - **General**: plugin toggle, **2FA enforcement scope** (Optional, Admins only or All users), Have I Been Pwned password check, email OTP toggle, **Allow passkeys** (see [Turning passkeys off](#turning-passkeys-off-345))
 - **LAN Bypass** — CIDR ranges, X-Forwarded-For trust, trusted proxies
-- **Security** — failed-attempt threshold, lockout duration, audit log size, and OIDC onboarding password policy (minimum length plus optional uppercase, lowercase, number, and symbol requirements)
+- **Security**: failed-attempt threshold, lockout duration, audit log size, password recovery by email with its second check and SMS gateway (see [Password recovery](#-password-recovery-374)), and OIDC onboarding password policy (minimum length plus optional uppercase, lowercase, number, and symbol requirements)
 - **SMTP**: host, port, SSL, credentials, from-address (required for email OTP and for alert emails)
 - **Push Notifications**: ntfy URL/topic, Gotify URL/token, Telegram bot token and chat ID, admin email addresses for alerts
 - **Hardening (v2.5)** — `RequireTwoFactorToDisable` (re-prompts before a user can self-disable 2FA), `StepUpLevel` (which admin actions re-prompt for 2FA), `AllowIndefiniteTrust` (gates the user-side opt-in for never-expiring trust), `DefaultLanguage` (server-wide UI default; users can still override per-user)
@@ -863,7 +866,7 @@ Closes the stolen-session takeover path. Before v2.5.6, an attacker who hijacked
 - **User choice** — exposes a per-user toggle on the Setup page; each user opts in individually.
 - **Forced** (default) — every user must submit a current factor before adding/replacing any 2FA factor.
 
-**Covered mutations**: adding/replacing TOTP, regenerating recovery codes, creating an app password, adding/removing a passkey, enabling/disabling email OTP, changing or clearing the email address that receives codes, and linking or unlinking a Telegram chat. All gated. An email address on file counts as an existing factor while email OTP is on, so an account whose only factor is email confirms these changes with an emailed code.
+**Covered mutations**: adding/replacing TOTP, regenerating recovery codes, creating an app password, adding/removing a passkey, enabling/disabling email OTP, changing or clearing the email address that receives codes, linking or unlinking a Telegram chat, and adding or removing the password recovery phone. All gated. An email address on file counts as an existing factor while email OTP is on, so an account whose only factor is email confirms these changes with an emailed code. While the [password recovery second check](#-password-recovery-374) is on, changing a recovery contact also needs the current password.
 
 **Proof of factor** — the step-up prompt accepts any of:
 - A current TOTP code from the user's authenticator app
@@ -1016,6 +1019,33 @@ Use SSL/TLS: ✓
 ### Per-user email addresses
 
 Email OTP needs the user's email address. In **Admin → Users**, edit each user's email field. The plugin doesn't auto-pull from Jellyfin user metadata (Jellyfin's `User` entity exposes email inconsistently across versions).
+
+---
+
+## 📱 Password recovery (#374)
+
+With **Settings → Security → Allow password recovery by email** on, the login page offers "Forgot password?" and the plugin emails a one-time reset link that lasts 30 minutes. It needs SMTP, an email address on file, and the **Public base URL** setting or Jellyfin's published server URL.
+
+**A second check before the new password.** **Second check for password resets**, right below it, decides whether the link alone is enough:
+
+- **Off** (default): the emailed link alone lets the user choose a new password.
+- **When available**: users who have a confirmed phone, a linked Telegram chat or an authenticator app also enter a code from one of them.
+- **Required**: every reset needs that code, and users with no way to get one are told to ask an administrator.
+
+The reset page offers SMS, then Telegram, then the authenticator app, and shows the password form only after a code is accepted. Email is never the second check, since the link already went there, and Telegram codes go only to a private chat with the bot. Codes last 5 minutes (1 to 30) and a new one can be sent after 60 seconds (1 to 1800); five wrong codes end the link. Sign-in is not affected.
+
+**Recovery contacts.** Users add a phone number in international format (`+14155550123`) on the Setup page and confirm it with the code it receives; the card appears when password recovery and the SMS gateway are on. Administrators see the masked number in each user's details on the Users tab and can remove it there. While the second check is on, changing a recovery contact (the email address, the Telegram chat or the phone) asks for the current password, and for the usual step-up code when it applies. Accounts whose password the plugin cannot check (for example LDAP) are told to ask an administrator.
+
+**SMS gateway.** **Send password recovery codes by text message through an SMS gateway** calls any HTTP SMS service with your templates:
+
+- **URL**: a public address must use HTTPS. An address on your own network (HTTP or HTTPS) also needs **Allow notifications to private/LAN addresses** under Push Notifications. Link-local and cloud metadata addresses are always refused.
+- **Method**: POST, or GET, which puts the phone number and the code in the URL, where gateways and proxies may log them.
+- **Request template**: must contain `{phone}` and `{message}`. With `application/json`, or any `+json` type, each value is escaped as the contents of a JSON string, so quote it: `{"phone":"{phone}","message":"{message}"}`. With `application/x-www-form-urlencoded`, or GET, each value is percent-encoded: `to={phone}&text={message}`.
+- **Message**: must contain `{code}`; `{minutes}` is the code lifetime and `{server}` the issuer name.
+- **Headers**: one `Name: Value` per line, for the credentials. Saved values come back as `(saved)`: leave the line as it is to keep the value. After a change of the gateway's scheme, host or port, type the values again.
+- **Limits**: messages per phone (5) and for the whole server (100) in a rolling 24 hours, and per reset link (3). 0 blocks them, failed attempts count too, and a restart starts the counters over.
+
+**Send test SMS** saves the SMS settings first and shows only the gateway's HTTP status. A 2xx answer means the gateway accepted the message, not that the phone received it. A shareable configuration export leaves the headers and the users' phones out, and importing one turns the gateway off.
 
 ---
 
@@ -1273,6 +1303,19 @@ POST /TwoFactorAuth/Verify                               — verify code against
 POST /TwoFactorAuth/Email/Send                           — request email OTP for current challenge
 POST /TwoFactorAuth/HeaderSignIn                         : bridge token for the user a trusted proxy names (#298)
 
+GET  /TwoFactorAuth/PasswordReset?token=...              : password reset page (HTML)
+POST /TwoFactorAuth/PasswordReset/Request                : email a reset link
+GET  /TwoFactorAuth/PasswordReset/Validate?token=...     : the link's state and the second checks it offers (#374)
+POST /TwoFactorAuth/PasswordReset/SendSms                : text a code for the link (#374)
+POST /TwoFactorAuth/PasswordReset/SendTelegram           : send a code to the private Telegram chat (#374)
+POST /TwoFactorAuth/PasswordReset/Verify                 : check a code, returns the completion token (#374)
+POST /TwoFactorAuth/PasswordReset/Complete               : set the new password
+GET  /TwoFactorAuth/Phone                                : own recovery phone, masked (auth, #374)
+POST /TwoFactorAuth/Phone/Link                           : text a confirmation code to a new number (auth, step-up)
+POST /TwoFactorAuth/Phone/Confirm                        : confirm the number with that code (auth)
+POST /TwoFactorAuth/Phone/Remove                         : remove the number (auth, step-up)
+POST /TwoFactorAuth/Telegram/Unlink                      : unlink the Telegram chat, proof in the JSON body (auth, step-up)
+
 POST /TwoFactorAuth/Setup/Totp                           — generate TOTP secret + QR (auth)
 POST /TwoFactorAuth/Setup/Totp/Confirm                   — confirm TOTP enrollment (auth)
 POST /TwoFactorAuth/Setup/Disable                        — disable 2FA for self (auth)
@@ -1298,6 +1341,8 @@ GET    /TwoFactorAuth/ApiKeys                            — list managed API ke
 POST   /TwoFactorAuth/ApiKeys                            — generate new API key
 DELETE /TwoFactorAuth/ApiKeys/{id}                       — delete API key
 POST   /TwoFactorAuth/Sessions/{id}/Revoke               — revoke an active session
+DELETE /TwoFactorAuth/Users/{userId}/Phone               : remove a user's recovery phone (#374)
+POST   /TwoFactorAuth/Sms/Test                           : send a test text message with the saved SMS gateway (#374)
 ```
 
 ---
