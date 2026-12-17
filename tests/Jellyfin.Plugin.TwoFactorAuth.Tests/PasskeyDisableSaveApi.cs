@@ -28,7 +28,7 @@ internal sealed class PasskeyDisableSaveApi : IDisposable
     private readonly Plugin? _previous = Plugin.Instance;
     private readonly Plugin _plugin;
     private readonly TestServer _server;
-    internal Guid Admin { get; } = Guid.NewGuid();
+    internal Guid Admin { get; }
     internal IUserManager Users { get; } = Substitute.For<IUserManager>();
     internal UserTwoFactorStore Store { get; }
     internal ChallengeStore Challenges { get; } = new();
@@ -37,12 +37,12 @@ internal sealed class PasskeyDisableSaveApi : IDisposable
     internal HttpClient Client { get; }
     internal PluginConfiguration Config => _plugin.Configuration;
 
-    internal PasskeyDisableSaveApi()
+    internal PasskeyDisableSaveApi(IApplicationHost? app = null, Guid? userId = null)
     {
         var paths = TestApplicationPaths.Create();
         var xml = Substitute.For<IXmlSerializer>();
         xml.DeserializeFromFile(typeof(PluginConfiguration), Arg.Any<string>()).Returns(new PluginConfiguration());
-        var app = Substitute.For<IApplicationHost>();
+        app ??= Substitute.For<IApplicationHost>();
         _plugin = new Plugin(paths, xml, app, NullLogger<Plugin>.Instance);
         Config.EmailOtpEnabled = false;
         Store = new UserTwoFactorStore(paths, Substitute.For<IServiceProvider>());
@@ -57,6 +57,7 @@ internal sealed class PasskeyDisableSaveApi : IDisposable
         Export = new ConfigExportService(Store, Score, NullLogger<ConfigExportService>.Instance, () => Config, passkeyDisableGuard);
         _server = new TestServer(new WebHostBuilder().ConfigureServices(services =>
         {
+            var limiter = new RateLimiter();
             services.AddAuthentication("test").AddScheme<AuthenticationSchemeOptions, PreferenceTestAuth>("test", _ => { });
             services.AddAuthorization(options => options.AddPolicy("RequiresElevation", p => p.RequireAuthenticatedUser()));
             services.AddSingleton(stepUp);
@@ -68,7 +69,7 @@ internal sealed class PasskeyDisableSaveApi : IDisposable
             services.AddTransient(_ => new Api.TwoFactorAuthController(
                 store: Store, challengeStore: Challenges, totpService: totp, emailOtpService: null!,
                 deviceTokenService: null!, devicePairingService: null!, notificationService: null!, sessionManager: null!,
-                userManager: Users, cookieSigner: null!, rateLimiter: null!, recoveryCodes: null!, appPasswords: null!,
+                userManager: Users, cookieSigner: null!, rateLimiter: limiter, recoveryCodes: null!, appPasswords: null!,
                 pendingPairings: null!, deviceManager: null!, sessionTerm: null!, passkeys: null!, passkeyChallenges: null!,
                 diagnostics: null!, stats: stats, userExport: null!, recoveryPdf: null!, ipBans: null!, allowlist: null!,
                 stepUp: stepUp, scoreService: Score, configExport: Export, onboardingProofs: null!, externalUrls: null!,
@@ -78,6 +79,7 @@ internal sealed class PasskeyDisableSaveApi : IDisposable
             appBuilder.UseRouting(); appBuilder.UseAuthentication(); appBuilder.UseAuthorization();
             appBuilder.UseEndpoints(e => e.MapControllers());
         }));
+        Admin = userId ?? Guid.NewGuid();
         Client = _server.CreateClient();
         Client.DefaultRequestHeaders.Add("X-Test-User", Admin.ToString());
     }

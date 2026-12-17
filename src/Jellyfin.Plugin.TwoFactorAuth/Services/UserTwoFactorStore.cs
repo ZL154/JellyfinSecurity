@@ -182,7 +182,16 @@ public class UserTwoFactorStore : IDisposable
     /// updates LastUsedAt while the user is also editing app passwords from
     /// the Setup page). Naïve Get/mutate/Save loses updates.
     /// </summary>
-    public async Task MutateAsync(Guid userId, Action<UserTwoFactorData> mutator)
+    public Task MutateAsync(Guid userId, Action<UserTwoFactorData> mutator)
+        => TryMutateAsync(userId, data =>
+        {
+            mutator(data);
+            return true;
+        });
+
+    // A policy check can veto a queued mutation under the same semaphore,
+    // before either the file or the cache is replaced.
+    internal async Task<bool> TryMutateAsync(Guid userId, Func<UserTwoFactorData, bool> mutator)
     {
         // [v2.5.7] (issue #55, Dasnap): refuse to mutate the empty-Guid slot.
         // Some failure-recording call site (likely a brute-force path during
@@ -194,7 +203,7 @@ public class UserTwoFactorStore : IDisposable
         // the GetUsers loop also skips any preexisting junk row.
         if (userId == Guid.Empty)
         {
-            return;
+            return false;
         }
         var sem = GetUserLock(userId);
         await sem.WaitAsync().ConfigureAwait(false);
@@ -210,12 +219,13 @@ public class UserTwoFactorStore : IDisposable
             var previousChat = data.TelegramChatId;
             var previousPhone = data.RecoveryPhone;
             var verifiedAt = data.RecoveryPhoneVerifiedAt;
-            mutator(data);
+            if (!mutator(data)) return false;
             if (previousChat != data.TelegramChatId) data.TelegramVersion = Guid.NewGuid();
             if (previousPhone != data.RecoveryPhone || verifiedAt != data.RecoveryPhoneVerifiedAt)
                 data.RecoveryPhoneVersion = Guid.NewGuid();
             await WriteUserFileAsync(data).ConfigureAwait(false);
             _userCache[userId] = data;
+            return true;
         }
         finally
         {

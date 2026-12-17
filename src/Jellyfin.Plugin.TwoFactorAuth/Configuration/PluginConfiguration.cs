@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Xml.Serialization;
 using MediaBrowser.Model.Plugins;
 
@@ -15,6 +16,17 @@ public class UserEmailEntry
     // Reset links are process-local. Replacing the mailbox invalidates
     // outstanding links even if the original address is later restored.
     internal Guid Version { get; set; } = Guid.NewGuid();
+
+    // SMTP permits case-sensitive local parts. Only the domain folds case.
+    internal static bool SameMailbox(string? a, string? b)
+    {
+        if (a is null || b is null) return a == b;
+        var ia = a.LastIndexOf('@');
+        var ib = b.LastIndexOf('@');
+        if (ia <= 0 || ib <= 0) return string.Equals(a, b, StringComparison.Ordinal);
+        return string.Equals(a[..ia], b[..ib], StringComparison.Ordinal)
+            && string.Equals(a[(ia + 1)..], b[(ib + 1)..], StringComparison.OrdinalIgnoreCase);
+    }
 
     [XmlAttribute("userId")]
     public string UserId { get; set; } = string.Empty;
@@ -552,6 +564,17 @@ public class PluginConfiguration : BasePluginConfiguration
     // serializes plugin config as XML and XmlSerializer cannot handle Dictionary.
     public List<UserEmailEntry> UserEmails { get; set; } = new();
 
+    // A request can span both the creation and removal of a mailbox.
+    // Track empty slots in memory for the lifetime of those requests.
+    internal ImmutableDictionary<string, Guid> EmptyMailboxVersions { get; set; }
+        = ImmutableDictionary.Create<string, Guid>(StringComparer.OrdinalIgnoreCase);
+
+    internal (string Email, Guid Version) MailboxSnapshot(string userId)
+    {
+        var entry = FindUserEmail(userId);
+        return (entry?.Email ?? string.Empty, entry?.Version ?? EmptyMailboxVersions.GetValueOrDefault(userId));
+    }
+
     internal UserEmailEntry? FindUserEmail(string userId)
         => UserEmails.FirstOrDefault(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
 
@@ -559,12 +582,21 @@ public class PluginConfiguration : BasePluginConfiguration
 
     public void SetUserEmail(string userId, string? email)
     {
-        if (string.Equals(GetUserEmail(userId), email, StringComparison.OrdinalIgnoreCase)) return;
-        UserEmails.RemoveAll(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
+        if (UserEmailEntry.SameMailbox(GetUserEmail(userId), email)) return;
+        // Concurrent readers must see either complete list, never the gap
+        // between deleting the old mailbox and inserting its replacement.
+        var updated = UserEmails.Where(e => !string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase)).ToList();
         if (!string.IsNullOrEmpty(email))
         {
-            UserEmails.Add(new UserEmailEntry { UserId = userId, Email = email });
+            updated.Add(new UserEmailEntry { UserId = userId, Email = email });
+            EmptyMailboxVersions = EmptyMailboxVersions.Remove(userId);
         }
+        else
+        {
+            EmptyMailboxVersions = EmptyMailboxVersions.SetItem(userId, Guid.NewGuid());
+        }
+
+        UserEmails = updated;
     }
 
     // What appears in authenticator apps (issuer field of otpauth:// URI).
