@@ -27,6 +27,7 @@ namespace Jellyfin.Plugin.TwoFactorAuth.Tests;
 /// could sign in with the password alone through the portal while the admin had
 /// switched password sign-in off — bypassing the identity provider.
 /// </summary>
+[Collection("SignInPolicy")]
 public sealed class StandalonePortalDisablePasswordLoginTests : IDisposable
 {
     private readonly Plugin? _previous = Plugin.Instance;

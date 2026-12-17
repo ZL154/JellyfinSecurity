@@ -150,12 +150,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             before = Configuration;
             ReconcileMailboxVersions(before, incoming);
 
-            // BasePlugin.UpdateConfiguration publishes before writing. Save the
-            // candidate first so a serialization failure leaves the live object
-            // intact. A subscriber failure after the write must keep the new one.
-            SaveConfiguration(incoming);
-            Configuration = incoming;
-            ConfigurationChanged?.Invoke(this, incoming);
+            // Jellyfin publishes before writing. If the write fails, the new
+            // values stay in memory until the next successful save.
+            base.UpdateConfiguration(incoming);
         }
 
         // [#351] Turning automatic GeoIP updates on, or a detector on while
@@ -164,15 +161,6 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         if (GeoIpDownloadService.ShouldRunAfterSave(before, incoming))
         {
             QueueGeoIpUpdate();
-        }
-    }
-
-    public override void SaveConfiguration()
-    {
-        // Other settings writers must pick the live instance after publication.
-        lock (MailboxLock)
-        {
-            base.SaveConfiguration();
         }
     }
 
