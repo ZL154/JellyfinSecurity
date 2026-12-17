@@ -388,16 +388,26 @@ public class ConfigExportService
                 string.Join(", ", changedProviders), retired.Count);
         }
 
-        // Mutate the live config in place via reflection so any held reference to
-        // Plugin.Instance.Configuration sees the new values immediately.
-        foreach (var prop in typeof(PluginConfiguration).GetProperties(
-            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+        lock (Plugin.MailboxLock)
         {
-            if (!prop.CanWrite) continue;
-            prop.SetValue(live, prop.GetValue(clone));
+            var plugin = Plugin.Instance;
+            if (!ReferenceEquals(live, _configAccessor()) || (plugin is not null && !ReferenceEquals(live, plugin.Configuration)))
+            {
+                return (new ImportResult(false, "Configuration changed during import. Try again."), retired.Count);
+            }
+
+            Plugin.ReconcileMailboxVersions(live, clone);
+            // Persist before touching any live setting. Keep existing references
+            // valid and copy the process-local revisions excluded from the export.
+            plugin?.SaveConfiguration(clone);
+            foreach (var prop in typeof(PluginConfiguration).GetProperties(
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+            {
+                if (prop.CanWrite) prop.SetValue(live, prop.GetValue(clone));
+            }
+            live.EmptyMailboxVersions = clone.EmptyMailboxVersions;
         }
 
-        Plugin.Instance?.SaveConfiguration();
         _logger.LogInformation("Plugin configuration applied from import");
         return (null, retired.Count);
     }

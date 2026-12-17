@@ -1304,13 +1304,36 @@ public class OidcService : IDisposable
                 case EmailAutoFill.Fill:
                     lock (Plugin.MailboxLock)
                     {
-                        if (!TryFillEmail(checkedCfg, Plugin.Instance?.Configuration, emailUserKey, claims.Email))
+                        var plugin = Plugin.Instance;
+                        if (plugin is null) break;
+                        var live = plugin.Configuration;
+                        if (!createdNow && live.PasswordRecoverySecondChannel != PasswordRecoverySecondChannel.Off)
+                        {
+                            _logger.LogInformation(
+                                "OIDC email auto-fill skipped for {User}: the password recovery second check is on, so the email must be set on the account page.",
+                                matchedUser.Username.Contains('@') ? emailUserKey : matchedUser.Username);
+                            break;
+                        }
+
+                        var addresses = live.UserEmails;
+                        var emptyVersions = live.EmptyMailboxVersions;
+                        if (!TryFillEmail(checkedCfg, live, emailUserKey, claims.Email))
                         {
                             _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User}: the configuration changed during sign-in", matchedUser.Username);
                             break;
                         }
 
-                        Plugin.Instance!.SaveConfiguration();
+                        try
+                        {
+                            plugin.SaveConfiguration();
+                        }
+                        catch
+                        {
+                            // A later self-service save must retry an unpersisted fill.
+                            live.UserEmails = addresses;
+                            live.EmptyMailboxVersions = emptyVersions;
+                            throw;
+                        }
                     }
                     _logger.LogInformation("[2FA] OIDC filled email for {User} from IdP claim '{Claim}'", matchedUser.Username, provider.EmailClaim);
                     break;
