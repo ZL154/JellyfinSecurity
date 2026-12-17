@@ -720,10 +720,10 @@
                                 <label for="cfgPasswordRecoverySecondChannel" style="font-weight:500;" data-i18n-key="tfa.admin.settings.lbl_recovery_second">Second check for password resets</label>
                                 <select id="cfgPasswordRecoverySecondChannel" class="tfa-input" style="width:100%;max-width:640px;">
                                     <option value="Off" data-i18n-key="tfa.admin.settings.recovery_second_off">Off: the emailed link is enough</option>
-                                    <option value="WhenAvailable" data-i18n-key="tfa.admin.settings.recovery_second_when_available">When available: also ask for a code when the user has a way to get one</option>
+                                    <option value="WhenAvailable" data-i18n-key="tfa.admin.settings.recovery_second_when_available">If enrolled: ask for a code if the user set up a phone, Telegram or app</option>
                                     <option value="Required" data-i18n-key="tfa.admin.settings.recovery_second_required">Required: always ask for a code; users who cannot get one ask an administrator</option>
                                 </select>
-                                <div class="tfa-help" data-i18n-key="tfa.admin.settings.recovery_second_help">After the emailed link, the reset page asks for a code sent by text message or Telegram, or one from the user's authenticator app. Email is never the second check, since the link already went there. Telegram counts only for a private chat with the bot. Sign-in is not affected.</div>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.settings.recovery_second_help">After the emailed link, the reset page asks for a code sent by text message or Telegram, or one from the user's authenticator app. Email is never the second check, since the link already went there. "If enrolled" requires the code from a user with a confirmed phone number, a linked Telegram chat or a verified authenticator app, even when no code can reach them now (SMS off, no Telegram bot, or a chat that is not private); such a user asks an administrator. Only a private chat with the bot receives codes. Sign-in is not affected.</div>
                                 <div style="display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap;">
                                     <label for="cfgRecoveryCodeTtlMinutes" style="margin:0;" data-i18n-key="tfa.admin.settings.lbl_recovery_code_ttl">Code lifetime (minutes)</label>
                                     <input type="number" id="cfgRecoveryCodeTtlMinutes" class="tfa-input" style="width:80px;" min="1" max="30" />
@@ -1171,7 +1171,7 @@
                                 <input type="password" id="importPassphrase" class="tfa-input" placeholder="Passphrase (encrypted exports only)" data-i18n-placeholder="tfa.admin.passphrase_placeholder" style="flex:1;min-width:240px;" />
                                 <button type="button" class="tfa-btn tfa-btn-primary" id="btnImportConfig" data-i18n-key="tfa.admin.btn_apply_import">Apply import</button>
                             </div>
-                            <div id="importResult" style="margin-top:10px;font-size:13px;"></div>
+                            <div id="importResult" role="status" style="margin-top:10px;font-size:13px;"></div>
                         </div>
 
                     </div>

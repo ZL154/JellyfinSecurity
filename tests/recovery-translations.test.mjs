@@ -94,3 +94,24 @@ test('the SMS gateway address help names the private-address switch and its sect
         assert(help.includes(bundles[lang]['tfa.admin.settings.push_heading']), `${lang}: the section is named as the page labels it`);
     }
 });
+
+// [#374] The middle policy asks for the code from what a user has enrolled,
+// whether or not a code can reach them now (PasswordResetService), and the
+// help explains that option by the name the select shows.
+test('the second check help names the enrollment option as each language labels it', () => {
+    for (const lang of LANGUAGES) {
+        const option = bundles[lang]['tfa.admin.settings.recovery_second_when_available'];
+        const name = option.split(/[:：]/)[0].trim();
+        assert(name.length > 0 && name.length < option.length, `${lang}: the option starts with its name`);
+        assert(bundles[lang]['tfa.admin.settings.recovery_second_help'].includes(name), `${lang}: the help names "${name}"`);
+    }
+});
+
+test('the private-address notice of the SMS test names the switch, its section and the Save button as each language labels them', () => {
+    for (const lang of LANGUAGES) {
+        const notice = bundles[lang]['tfa.admin.settings.sms_test_private_unsaved'];
+        for (const key of ['opt_allow_private_notif', 'push_heading', 'btn_save']) {
+            assert(notice.includes(bundles[lang]['tfa.admin.settings.' + key]), `${lang}: ${key}`);
+        }
+    }
+});

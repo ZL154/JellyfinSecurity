@@ -275,7 +275,11 @@
                 // rather than leaving the modal stuck non-functional. A 429 from
                 // the server (rate-limit hit) shows a distinct message and stops
                 // retrying, returning the original 403 to the caller.
-                function stepUpFetch(input, init) {
+                // [#374] rebuild, when given, is called after the proof and
+                // resolves with the init to send in place of the original, so
+                // a body built before the prompt is not replayed over changes
+                // made while it was open.
+                function stepUpFetch(input, init, rebuild) {
                     var fullInput = (typeof input === 'string' && input.indexOf('http') !== 0)
                         ? ApiClient.serverAddress() + '/' + input
                         : input;
@@ -300,8 +304,13 @@
                                     }).then(function(verifyResp) {
                                         if (verifyResp.ok) {
                                             // Verified — modal already closed by submit handler;
-                                            // replay the original request once.
-                                            return fetch(fullInput, fullInit);
+                                            // replay the original request once, or the one
+                                            // rebuild makes.
+                                            if (!rebuild) return fetch(fullInput, fullInit);
+                                            return Promise.resolve(rebuild()).then(function(next) {
+                                                if (!next.headers) next.headers = getHeaders();
+                                                return fetch(fullInput, next);
+                                            });
                                         }
                                         // [#320] A proxy's page in place of the plugin's answer says
                                         // nothing about the code: stop asking and hand the page to
@@ -1264,10 +1273,16 @@
                 // ApiClient.updatePluginConfiguration does not know the 403 +
                 // stepUpRequired answer and just fails. Resolves with the
                 // response, cancelled prompt included; callers check r.ok.
-                function savePluginConfig(c) {
+                // [#374] reread, when given, resolves with the configuration
+                // to send after a step-up prompt, read again then.
+                function savePluginConfig(c, reread) {
                     return stepUpFetch('Plugins/' + pluginId + '/Configuration', {
                         method: 'POST',
                         body: JSON.stringify(c),
+                    }, reread && function() {
+                        return reread().then(function(fresh) {
+                            return { method: 'POST', body: JSON.stringify(fresh) };
+                        });
                     });
                 }
                 // [#345] A save that would turn passkeys off while some users
@@ -1295,11 +1310,15 @@
                 // none of these boxes: then every saved value stays as it is.
                 var RECOVERY_POLICIES = ['Off', 'WhenAvailable', 'Required'];
                 // A whole number from a box, or fallback when the box is missing
-                // or does not hold one.
+                // or does not hold one. The whole text counts: "0.9", "12abc"
+                // or a number past the 32-bit range keeps the saved value
+                // instead of being cut to the digits in front.
                 function intField(selector, fallback) {
                     var el = page.querySelector(selector);
-                    var n = el ? parseInt(el.value, 10) : NaN;
-                    return isNaN(n) ? fallback : n;
+                    var text = el ? String(el.value).trim() : '';
+                    if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text)) return fallback;
+                    var n = Number(text);
+                    return Number.isInteger(n) && Math.abs(n) <= 2147483647 ? n : fallback;
                 }
                 function countOr(value, fallback) {
                     return typeof value === 'number' ? value : fallback;
@@ -1324,6 +1343,7 @@
                     setValue('#cfgSmsPerResetToken', countOr(c.SmsPerResetToken, 3));
                     showSmsSaveError('');
                     syncSmsGetWarning();
+                    syncSmsTestButton();
                 }
                 // Save Settings writes all of it; Send test SMS only the gateway.
                 function applyRecoveryFields(c) {
@@ -1340,17 +1360,16 @@
                     c.SmsGatewayUrl = page.querySelector('#cfgSmsGatewayUrl').value.trim();
                     c.SmsGatewayMethod = page.querySelector('#cfgSmsGatewayMethod').value === 'GET' ? 'GET' : 'POST';
                     c.SmsGatewayContentType = page.querySelector('#cfgSmsGatewayContentType').value.trim();
-                    c.SmsGatewayHeaders = page.querySelector('#cfgSmsGatewayHeaders').value
-                        .split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+                    c.SmsGatewayHeaders = smsHeaderLines(page.querySelector('#cfgSmsGatewayHeaders').value);
                     c.SmsGatewayBodyTemplate = page.querySelector('#cfgSmsGatewayBodyTemplate').value.trim();
                     c.SmsMessageTemplate = page.querySelector('#cfgSmsMessageTemplate').value.trim();
                     c.SmsPerPhonePerDay = Math.max(0, intField('#cfgSmsPerPhonePerDay', countOr(c.SmsPerPhonePerDay, 5)));
                     c.SmsGlobalPerDay = Math.max(0, intField('#cfgSmsGlobalPerDay', countOr(c.SmsGlobalPerDay, 100)));
                     c.SmsPerResetToken = Math.max(0, intField('#cfgSmsPerResetToken', countOr(c.SmsPerResetToken, 3)));
-                    // The gateway address passes the same private-target rule as
-                    // the notification channels, so a test uses the box on screen.
-                    var privateEl = page.querySelector('#cfgAllowPrivateNotifTargets');
-                    if (privateEl) c.AllowPrivateNotificationTargets = privateEl.checked;
+                    // The gateway address passes the private-target rule of the
+                    // notification channels, but that switch is theirs: only
+                    // Save Settings writes it, and Send test SMS checks that the
+                    // box matches the saved value instead.
                 }
                 function syncSmsGetWarning() {
                     var methodEl = page.querySelector('#cfgSmsGatewayMethod');
@@ -1380,10 +1399,80 @@
                         return text;
                     });
                 }
+                // The header lines a box holds, as a save sends them.
+                function smsHeaderLines(text) {
+                    return String(text).split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+                }
+                // [#374] Typed SMS header values leave the page once a save
+                // carrying them is accepted. The box shows the "(saved)"
+                // markers again, so moving the gateway to another address
+                // needs the values typed again: the server refuses a marker
+                // that would follow it there. The markers are made here at
+                // once, the way the server masks them, then replaced by what
+                // the server reads back. A box the admin edited after the
+                // save left is not touched.
+                function smsHeaderParts(line) {
+                    var at = line.indexOf(':');
+                    var name = at > 0 ? line.slice(0, at).trim() : '';
+                    var value = at > 0 ? line.slice(at + 1).trim() : '';
+                    return name && value ? { name: name, value: value } : null;
+                }
+                function refreshSmsHeaders(sent) {
+                    var box = page.querySelector('#cfgSmsGatewayHeaders');
+                    var lines = sent || [];
+                    var typed = lines.some(function(line) {
+                        var parts = smsHeaderParts(line);
+                        return !parts || parts.value !== '(saved)';
+                    });
+                    if (!box || !typed || smsHeaderLines(box.value).join('\n') !== lines.join('\n')) return Promise.resolve();
+                    // A line without a name and a value is never sent, and the
+                    // server leaves it out too.
+                    var masked = lines.map(smsHeaderParts).filter(Boolean)
+                        .map(function(parts) { return parts.name + ': (saved)'; }).join('\n');
+                    box.value = masked;
+                    return ApiClient.getPluginConfiguration(pluginId).then(function(c) {
+                        if (c && Array.isArray(c.SmsGatewayHeaders) && box.value === masked) box.value = c.SmsGatewayHeaders.join('\n');
+                    }, function() {
+                        // The markers made here stay: they are what the server
+                        // would send back.
+                    });
+                }
+                // [#374] A test refused over an SMS limit waits as long as the
+                // server says, while the number and the two daily limits on
+                // screen are those it was refused with: another number may
+                // still fit its own limit and a changed limit may let it
+                // through, so the server decides those.
+                var smsTestHold = null;
+                function smsTestPhone() {
+                    var el = page.querySelector('#cfgSmsTestPhone');
+                    return String((el && el.value) || '').replace(/[\s().-]/g, '');
+                }
+                function smsTestRequest() {
+                    var box = function(selector) { var el = page.querySelector(selector); return el ? String(el.value).trim() : ''; };
+                    return [smsTestPhone(), box('#cfgSmsPerPhonePerDay'), box('#cfgSmsGlobalPerDay')].join('|');
+                }
+                function smsTestHeld() {
+                    return !!smsTestHold && smsTestHold.request === smsTestRequest();
+                }
+                function syncSmsTestButton() {
+                    var button = page.querySelector('#btnTestSms');
+                    if (button) button.disabled = smsTestHeld();
+                }
+                function holdSmsTest(request, seconds) {
+                    if (smsTestHold) clearTimeout(smsTestHold.timer);
+                    var hold = { request: request };
+                    hold.timer = setTimeout(function() {
+                        if (smsTestHold === hold) smsTestHold = null;
+                        syncSmsTestButton();
+                    }, Math.min(seconds * 1000, 2147483647));
+                    smsTestHold = hold;
+                    syncSmsTestButton();
+                }
                 // What a Send test SMS answer means. Only the gateway's own HTTP
                 // status is shown next to a reason in the admin's language;
-                // the server's text and the message never are.
-                function smsTestText(r, b) {
+                // the server's text and the message never are. zeroLimit says
+                // a daily limit was saved as 0, which refuses every message.
+                function smsTestText(r, b, zeroLimit) {
                     var replaced = proxyError(r);
                     if (replaced) return replaced;
                     b = b || {};
@@ -1399,7 +1488,15 @@
                         return _tr('tfa.admin.settings.sms_test_settings', 'These settings cannot send a message. Check the address (and whether private addresses are allowed), the method, the content type, the templates and the headers.');
                     }
                     if (r.status === 400) return _tr('tfa.admin.settings.sms_test_need_phone', 'Enter the phone number in international format, like +14155550123.');
-                    if (r.status === 429) return _tr('tfa.admin.settings.sms_test_limit', 'An SMS limit is reached. Try again later.');
+                    if (r.status === 429) {
+                        var wait = Number(b.retryAfterSeconds);
+                        if (zeroLimit) return _tr('tfa.admin.settings.sms_test_limit_zero', 'An SMS limit is set to 0, which stops every message. Raise it, then send the test again.');
+                        if (wait > 0) {
+                            return _tr('tfa.admin.settings.sms_test_wait', 'An SMS limit is reached. Try again in {minutes} min.')
+                                .split('{minutes}').join(String(Math.max(1, Math.ceil(wait / 60))));
+                        }
+                        return _tr('tfa.admin.settings.sms_test_limit', 'An SMS limit is reached. Try again later.');
+                    }
                     if (r.status === 503) return _tr('tfa.admin.settings.sms_test_off', 'The SMS gateway is off. Turn it on, then send the test again.');
                     if (r.status === 403) return _tr('tfa.admin.common.error', 'An error occurred. Check that step-up is satisfied.');
                     // A 502 is the gateway's answer: its status, if it gave one.
@@ -1749,37 +1846,71 @@
                     });
                 });
                 // [#374] The server sends the test with the saved settings, so the
-                // SMS boxes are saved first, as for the other tests.
-                page.querySelector('#btnTestSms').addEventListener('click', function() {
+                // SMS boxes are saved first, as for the other tests. They go
+                // onto the configuration as read right before the POST, read
+                // again after a step-up prompt. The private-address switch
+                // belongs to the notification settings: the test keeps its
+                // saved value and asks for Save Settings when the box differs.
+                // A cached admin.html from before #374 has no such button.
+                var testSmsButton = page.querySelector('#btnTestSms');
+                if (testSmsButton) testSmsButton.addEventListener('click', function() {
                     var out = page.querySelector('#smsTestResult');
-                    var phone = String(page.querySelector('#cfgSmsTestPhone').value || '').replace(/[\s().-]/g, '');
+                    if (smsTestHeld()) return;
+                    var phone = smsTestPhone();
                     if (!/^[+][1-9][0-9]{1,14}$/.test(phone)) {
                         out.style.color = '#f44336';
                         out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_need_phone', 'Enter the phone number in international format, like +14155550123.');
                         return;
                     }
+                    var request = smsTestRequest();
+                    // What the last body built carried: its header lines, until
+                    // they are masked again, and the two daily limits.
+                    var sent = null;
+                    function withSmsFields() {
+                        return ApiClient.getPluginConfiguration(pluginId).then(function(c) {
+                            var privateEl = page.querySelector('#cfgAllowPrivateNotifTargets');
+                            if (privateEl && privateEl.checked !== (c.AllowPrivateNotificationTargets === true)) {
+                                var unsaved = new Error('The private-address switch differs from the saved setting.');
+                                unsaved.privateUnsaved = true;
+                                throw unsaved;
+                            }
+                            applySmsFields(c);
+                            sent = { headers: c.SmsGatewayHeaders, perPhone: c.SmsPerPhonePerDay, global: c.SmsGlobalPerDay };
+                            return c;
+                        });
+                    }
                     out.style.color = '#888'; out.textContent = _tr('tfa.admin.settings.saving_sending', 'Saving + sending…');
                     showSmsSaveError('');
-                    ApiClient.getPluginConfiguration(pluginId).then(function(c) {
-                        applySmsFields(c);
-                        return savePluginConfig(c);
+                    withSmsFields().then(function(c) {
+                        return savePluginConfig(c, withSmsFields);
                     }).then(function(r) {
                         if (!r.ok) return Promise.reject(r);
-                        return stepUpFetch('TwoFactorAuth/Sms/Test', {
-                            method: 'POST',
-                            headers: getHeaders(),
-                            body: JSON.stringify({ Phone: phone }),
+                        return refreshSmsHeaders(sent.headers).then(function() {
+                            sent.headers = null;
+                            return stepUpFetch('TwoFactorAuth/Sms/Test', {
+                                method: 'POST',
+                                headers: getHeaders(),
+                                body: JSON.stringify({ Phone: phone }),
+                            });
                         }).then(function(t) {
                             return t.clone().json().catch(function() { return null; }).then(function(b) {
-                                var sent = t.ok && !!b && b.sent === true;
-                                out.style.color = sent ? '#4caf50' : '#f44336';
-                                out.textContent = (sent ? '✓ ' : '✗ ') + smsTestText(t, b);
+                                var accepted = t.ok && !!b && b.sent === true;
+                                var zeroLimit = sent.perPhone === 0 || sent.global === 0;
+                                out.style.color = accepted ? '#4caf50' : '#f44336';
+                                out.textContent = (accepted ? '✓ ' : '✗ ') + smsTestText(t, b, zeroLimit);
+                                var wait = Number((b || {}).retryAfterSeconds);
+                                if (t.status === 429 && wait > 0 && !zeroLimit) holdSmsTest(request, wait);
                             });
                         }, function() {
                             out.style.color = '#f44336';
                             out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_failed', 'The test message was not sent.');
                         });
                     }).catch(function(r) {
+                        if (r && r.privateUnsaved) {
+                            out.style.color = '#f44336';
+                            out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_private_unsaved', '"Allow notifications to private/LAN addresses" under Push Notifications differs from the saved setting. Save it with "Save Settings" first, then send the test again.');
+                            return;
+                        }
                         // The save was refused: nothing was tested.
                         return smsSaveErrorText(r).then(function(known) {
                             return known || failureMessage(r).then(function(why) {
@@ -1790,6 +1921,10 @@
                             out.textContent = '✗ ' + text;
                         });
                     });
+                });
+                ['#cfgSmsTestPhone', '#cfgSmsPerPhonePerDay', '#cfgSmsGlobalPerDay'].forEach(function(selector) {
+                    var el = page.querySelector(selector);
+                    if (el) el.addEventListener('input', syncSmsTestButton);
                 });
                 var smsMethodEl = page.querySelector('#cfgSmsGatewayMethod');
                 if (smsMethodEl) smsMethodEl.addEventListener('change', syncSmsGetWarning);
@@ -1953,10 +2088,11 @@
                         c.HideTwoFactorSetupForSsoUsers = hideSetupSsoSaveEl ? hideSetupSsoSaveEl.checked : false;
                         // v2.5.0: persist hardening toggles through the gated endpoint.
                         // Broader plugin config (other fields) still posts to the
-                        // standard /Plugins/{guid}/Configuration endpoint. Store
-                        // current config ref so the HardeningConfig POST can pass
-                        // StepUpWindowSeconds through unchanged.
-                        _currentConfig = c;
+                        // standard /Plugins/{guid}/Configuration endpoint. Keep
+                        // StepUpWindowSeconds so the HardeningConfig POST can pass
+                        // it through unchanged. [#374] Only that number: the whole
+                        // object would keep typed SMS header values on the page.
+                        _stepUpWindowSeconds = c.StepUpWindowSeconds;
                         // [v2.5.8] (issue #57, lorenatkin): route the main config
                         // POST through stepUpFetch so the v2.5.6
                         // PluginConfigStepUpFilter's 403 + stepUpRequired response
@@ -1973,7 +2109,7 @@
                                 // [#345] The step-up modal caches whether passkeys
                                 // are allowed, and this save may have changed it.
                                 _stepUpFactorsPromise = null;
-                                return true;
+                                return refreshSmsHeaders(c.SmsGatewayHeaders).then(function() { return true; });
                             }
                             // Nothing was saved, and the form keeps what the
                             // admin set: no reload, no box put back.
@@ -2006,7 +2142,7 @@
                             // the enum NAME, not parseInt() of it. See the
                             // matching load handler comment above.
                             StepUpLevel: page.querySelector('#cfgStepUpLevel').value || 'Off',
-                            StepUpWindowSeconds: (_currentConfig && _currentConfig.StepUpWindowSeconds) || 300,
+                            StepUpWindowSeconds: _stepUpWindowSeconds || 300,
                             AllowIndefiniteTrust: indefEl ? indefEl.checked : false,
                         };
                         return stepUpFetch('TwoFactorAuth/Admin/HardeningConfig', {
@@ -2033,7 +2169,7 @@
                         });
                     });
                 });
-                var _currentConfig = null;
+                var _stepUpWindowSeconds = null;
 
                 // ---- v2.5.0: BACKUP & RESTORE ----
                 document.getElementById('btnExportConfigOnly')?.addEventListener('click', async () => {
@@ -2073,19 +2209,27 @@
 
                 document.getElementById('btnImportConfig')?.addEventListener('click', async () => {
                     const envText = document.getElementById('importEnvelope').value.trim();
-                    const passphrase = document.getElementById('importPassphrase').value;
+                    const passphraseEl = document.getElementById('importPassphrase');
+                    const passphrase = passphraseEl.value;
                     if (!envText) { alert(_tr('tfa.admin.backup.need_envelope', 'Paste an export envelope first')); return; }
                     const resultEl = document.getElementById('importResult');
                     resultEl.innerHTML = escapeHtml(_tr('tfa.admin.import_in_progress', 'Importing…'));
                     try {
-                        const resp = await stepUpFetch(ApiClient.getUrl('TwoFactorAuth/Config/Import'), {
+                        // [#374] The session header goes along, as with every
+                        // other admin call: without it the server turns the
+                        // import away before any step-up prompt. The passphrase
+                        // leaves its box once it is in the request. The result
+                        // box is a status region; a failure is an alert in it.
+                        const request = {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: Object.assign(getHeaders(), { 'Content-Type': 'application/json' }),
                             body: JSON.stringify({ envelope: envText, passphrase: passphrase || null })
-                        });
+                        };
+                        passphraseEl.value = '';
+                        const resp = await stepUpFetch(ApiClient.getUrl('TwoFactorAuth/Config/Import'), request);
                         const data = await resp.json().catch(() => ({}));
                         if (!resp.ok) {
-                            resultEl.innerHTML = '<span style="color:#d9534f">' + escapeHtml(_tr('tfa.admin.import_failed', 'Failed:')) + ' ' + escapeHtml(data.message || proxyError(resp) || _tr('tfa.admin.common.unknown_error', 'unknown error')) + '</span>';
+                            resultEl.innerHTML = '<span role="alert" style="color:#d9534f">' + escapeHtml(_tr('tfa.admin.import_failed', 'Failed:')) + ' ' + escapeHtml(data.message || proxyError(resp) || _tr('tfa.admin.common.unknown_error', 'unknown error')) + '</span>';
                             return;
                         }
                         // [#374] A shareable import always leaves the SMS gateway
@@ -2101,7 +2245,7 @@
                         // import: a Save now would write them back, the SMS
                         // gateway switch included.
                         loadSettings();
-                    } catch (e) { resultEl.innerHTML = '<span style="color:#d9534f">' + escapeHtml(_tr('tfa.admin.import_network_error', 'Network error:')) + ' ' + escapeHtml(e.message) + '</span>'; }
+                    } catch (e) { resultEl.innerHTML = '<span role="alert" style="color:#d9534f">' + escapeHtml(_tr('tfa.admin.import_network_error', 'Network error:')) + ' ' + escapeHtml(e.message) + '</span>'; }
                 });
 
                 // ---- v2.0 SSO PROVIDERS ----

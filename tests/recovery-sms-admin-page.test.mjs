@@ -44,17 +44,46 @@ const SMS_CONFIG = {
 
 const settle = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)); };
 
+// The elements this branch added to admin.html (every id in it that the
+// page at 8c4ab27 lacks): a cached page from before it has none of them.
+const NEW_IDS = [
+    'btnTestSms', 'cfgPasswordRecoverySecondChannel', 'cfgRecoveryCodeTtlMinutes', 'cfgRecoveryResendSeconds',
+    'cfgSmsGatewayBodyTemplate', 'cfgSmsGatewayContentType', 'cfgSmsGatewayEnabled', 'cfgSmsGatewayHeaders',
+    'cfgSmsGatewayMethod', 'cfgSmsGatewayUrl', 'cfgSmsGlobalPerDay', 'cfgSmsMessageTemplate', 'cfgSmsPerPhonePerDay',
+    'cfgSmsPerResetToken', 'cfgSmsTestPhone', 'smsContentTypes', 'smsGetWarning', 'smsSaveError', 'smsTestResult',
+];
+
+// The configuration as the server hands it to the page
+// (ConfigSecrets.Redact): each SMS header value reads "(saved)", and a line
+// without a name and a value is left out.
+const masked = config => {
+    const copy = structuredClone(config);
+    if (Array.isArray(copy.SmsGatewayHeaders)) {
+        copy.SmsGatewayHeaders = copy.SmsGatewayHeaders.flatMap(line => {
+            const at = String(line).indexOf(':');
+            const name = at > 0 ? line.slice(0, at).trim() : '';
+            const value = at > 0 ? line.slice(at + 1).trim() : '';
+            return name && value ? [`${name}: (saved)`] : [];
+        });
+    }
+    return copy;
+};
+
 // [#374] The whole admin script, loaded as the dashboard runs it, over a
 // stand-in DOM and server (the same approach as
 // passkeys-disabled-admin-page.test.mjs). Every element the script looks up
-// exists and keeps what the script writes. routes answers a request by
-// "METHOD path": a list answers in order, a function gets the body and the
-// server. Configuration and hardening saves without a route succeed (a
-// configuration save is stored); any other request without a route fails
-// the test.
-function adminPage({config = {}, routes = {}, language, confirmAnswer = true} = {}) {
+// exists and keeps what the script writes, except the ids in missing.
+// routes answers a request by "METHOD path": a list answers in order, a
+// function gets the body and the server. Configuration and hardening saves
+// without a route succeed (a configuration save is stored); any other
+// request without a route fails the test. A configuration read comes back
+// masked as the server sends it; onRead sees each read by its count first,
+// and the reads counted in readFails fail. Timers never run on their own: a
+// test runs one from timers.
+function adminPage({config = {}, routes = {}, language, confirmAnswer = true, missing = [], readFails = [], onRead} = {}) {
     const elements = new Map();
     const toggles = [];
+    const absent = new Set(missing.map(id => '#' + id));
     const make = key => {
         const listeners = {};
         const classes = new Set();
@@ -75,6 +104,7 @@ function adminPage({config = {}, routes = {}, language, confirmAnswer = true} = 
         return el;
     };
     const element = key => {
+        if (absent.has(key)) return null;
         if (!elements.has(key)) elements.set(key, make(key));
         return elements.get(key);
     };
@@ -98,6 +128,9 @@ function adminPage({config = {}, routes = {}, language, confirmAnswer = true} = 
     const server = {get stored() { return stored; }, set stored(value) { stored = value; }};
     const reads = {config: 0};
     const requests = [];
+    // Reads and requests in the order they happened.
+    const events = [];
+    const timers = [];
     const alerts = [];
     const confirms = [];
     const answer = (status, body) => ({
@@ -109,8 +142,8 @@ function adminPage({config = {}, routes = {}, language, confirmAnswer = true} = 
     });
     const context = {
         console,
-        setTimeout: () => 0,
-        clearTimeout() {},
+        setTimeout: (fn, ms) => { timers.push({fn, ms}); return timers.length; },
+        clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cleared = true; },
         confirm: message => { confirms.push(message); return confirmAnswer; },
         alert: message => { alerts.push(String(message)); },
         document: {
@@ -128,14 +161,21 @@ function adminPage({config = {}, routes = {}, language, confirmAnswer = true} = 
             getPluginConfiguration: async id => {
                 assert.equal(id, PLUGIN_ID);
                 reads.config++;
-                return structuredClone(stored);
+                events.push('READ');
+                if (onRead) onRead(reads.config);
+                if (readFails.includes(reads.config)) throw new Error('read failed');
+                return masked(stored);
             },
         },
         fetch: async (url, init = {}) => {
             const method = init.method || 'GET';
             const body = init.body === undefined ? undefined : JSON.parse(init.body);
             const path = String(url).startsWith(SERVER + '/') ? String(url).slice(SERVER.length + 1) : String(url);
-            requests.push({path, method, body});
+            // Whether the session header and the JSON type went along, never
+            // the header's value.
+            const headers = init.headers || {};
+            requests.push({path, method, body, hasAuth: !!headers.Authorization, json: headers['Content-Type'] === 'application/json'});
+            if (path !== 'TwoFactorAuth/MyStatus') events.push(`${method} ${path}`);
             const route = routes[`${method} ${path}`];
             let next;
             if (typeof route === 'function') next = route(body, server);
@@ -157,8 +197,22 @@ function adminPage({config = {}, routes = {}, language, confirmAnswer = true} = 
         context.tfaI18n = {tr: (key, fallback) => bundle[key] ?? fallback, proxyErrorMessage: () => ''};
     }
     runInNewContext(adminScript, context);
+    // Every string the page's globals reach, functions and Node's console
+    // aside.
+    const globalText = () => {
+        const seen = new WeakSet([context.console]);
+        const found = [];
+        const walk = value => {
+            if (typeof value === 'string') { found.push(value); return; }
+            if (!value || typeof value !== 'object' || seen.has(value)) return;
+            seen.add(value);
+            for (const key of Object.keys(value)) walk(value[key]);
+        };
+        walk(context);
+        return found.join('\n');
+    };
     return {
-        el: element, make, requests, reads, alerts, confirms, toggles,
+        el: element, make, requests, reads, alerts, confirms, toggles, events, timers, globalText,
         get stored() { return stored; },
         paths: () => requests.filter(r => r.path !== 'TwoFactorAuth/MyStatus').map(r => `${r.method} ${r.path}`),
         calls: (method, path) => requests.filter(r => r.method === method && r.path === path),
@@ -319,17 +373,16 @@ test('Send test SMS saves the SMS boxes first, then sends the number through the
     await p.openSettings();
     p.el(BOXES.url).value = 'https://sms.example.test/new';
     p.el(BOXES.policy).value = 'Required';
-    p.el('#cfgAllowPrivateNotifTargets').checked = true;
     p.el('#cfgSmsTestPhone').value = '+1 (415) 555-0123';
     await p.click('#btnTestSms');
     assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true, 'the step-up prompt is open');
     await p.proveStepUp();
     assert.deepEqual(p.paths(), [`POST ${CONFIG}`, `POST ${SMS_TEST}`, `POST ${VERIFY}`, `POST ${SMS_TEST}`]);
-    const saved = p.calls('POST', CONFIG)[0].body;
-    assert.equal(saved.SmsGatewayUrl, 'https://sms.example.test/new');
-    assert.equal(saved.AllowPrivateNotificationTargets, true, 'the gateway is tested with the private-address switch on screen');
-    assert.equal(saved.PasswordRecoverySecondChannel, 'WhenAvailable', 'the test saves the gateway, not the policy');
+    // The test saves the gateway boxes and nothing else: not the policy on
+    // screen, not the private-address switch, which keeps its saved value.
+    assert.deepEqual(p.calls('POST', CONFIG)[0].body, {...SMS_CONFIG, SmsGatewayUrl: 'https://sms.example.test/new'});
     for (const sent of p.calls('POST', SMS_TEST)) assert.deepEqual(sent.body, {Phone: '+14155550123'});
+    for (const sent of p.requests) assert.equal(sent.hasAuth, true, `${sent.method} ${sent.path} carries the session`);
     assert.equal(p.el('#smsTestResult').textContent, '✓ ' + en[S + 'sms_test_sent'] + ' (HTTP 202)');
     assert.equal(p.el('#smsTestResult').style.color, '#4caf50');
 });
@@ -393,6 +446,217 @@ test('a refused save stops the test and says why', async () => {
         assert.equal(p.calls('POST', SMS_TEST).length, 0, 'nothing is tested with unsaved settings');
         assert.equal(p.el('#smsTestResult').textContent, '✗ ' + text);
         assert.equal(p.el('#smsSaveError').style.display, box);
+    }
+});
+
+test('a step-up prompt during the test pre-save writes the gateway boxes over the settings read after the proof', async () => {
+    const config = {...SMS_CONFIG, PasswordRecoverySecondChannel: 'Off', UserEmails: [{UserId: UID, Email: 'old@example.test'}]};
+    const p = adminPage({config, routes: {
+        [`POST ${CONFIG}`]: [{status: 403, body: PROOF_REQUIRED}, {status: 200}],
+        [`POST ${SMS_TEST}`]: [{status: 200, body: {sent: true, statusCode: 202}}],
+    }});
+    await p.openSettings();
+    p.el(BOXES.url).value = 'https://sms.example.test/new';
+    p.el('#cfgSmsTestPhone').value = '+14155550123';
+    await p.click('#btnTestSms');
+    assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true, 'the step-up prompt is open');
+    // While the prompt is open the user changes the address and another
+    // admin turns the second check on.
+    p.stored.UserEmails[0].Email = 'current@example.test';
+    p.stored.PasswordRecoverySecondChannel = 'Required';
+    const meanwhile = structuredClone(p.stored);
+    await p.proveStepUp();
+    // The settings tab reads once, the pre-save once, the prompt once for the
+    // factors it offers (loadStepUpFactors), and the pre-save again after the
+    // proof, right before its POST.
+    assert.deepEqual(p.events, ['READ', 'READ', `POST ${CONFIG}`, 'READ', `POST ${VERIFY}`, 'READ', `POST ${CONFIG}`, `POST ${SMS_TEST}`]);
+    assert.deepEqual(p.calls('POST', CONFIG)[1].body, {...meanwhile, SmsGatewayUrl: 'https://sms.example.test/new'},
+        'the body sent after the proof is built from the settings as they are then');
+    for (const sent of p.requests) assert.equal(sent.hasAuth, true, `${sent.method} ${sent.path} carries the session`);
+    assert.deepEqual(p.stored, {...meanwhile, SmsGatewayUrl: 'https://sms.example.test/new'});
+    assert.equal(p.el('#smsTestResult').textContent, '✓ ' + en[S + 'sms_test_sent'] + ' (HTTP 202)');
+});
+
+// ConfigSecrets.ValidateSmsHeaders: a "(saved)" header value cannot follow
+// the gateway to another origin.
+const origin = url => { const u = new URL(url); return `${u.protocol}//${u.hostname}:${u.port}`; };
+const headerRule = (body, server) => {
+    const keeps = (body.SmsGatewayHeaders || []).some(line => /:\s*\(saved\)$/.test(line));
+    return keeps && origin(body.SmsGatewayUrl) !== origin(server.stored.SmsGatewayUrl)
+        ? {status: 400, body: {message: REENTER}}
+        : {status: 200};
+};
+
+for (const button of ['#btnSaveSettings', '#btnTestSms']) {
+    test(`after ${button} saves a typed header value, the box shows what the server saved, so a new address needs the value again`, async () => {
+        const p = adminPage({config: SMS_CONFIG, language: 'pt', routes: {
+            [`POST ${CONFIG}`]: headerRule,
+            [`POST ${SMS_TEST}`]: [{status: 200, body: {sent: true, statusCode: 202}}],
+        }});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el(BOXES.headers).value = 'Authorization: (saved)\nX-Example: sample\nBroken';
+        await p.click(button);
+        assert.deepEqual(p.calls('POST', CONFIG)[0].body.SmsGatewayHeaders, ['Authorization: (saved)', 'X-Example: sample', 'Broken']);
+        assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Example: (saved)', 'the typed value left the box');
+        assert(!p.globalText().includes('sample'), 'and no global keeps it');
+        const after = p.events.indexOf(`POST ${CONFIG}`);
+        assert.equal(p.events[after + 1], 'READ', 'read back right after the save, before anything else');
+        if (button === '#btnTestSms') assert.deepEqual(p.events.slice(after + 2), [`POST ${SMS_TEST}`]);
+        // The address changes afterwards: the server refuses the saved value
+        // there, and the typed one is no longer on the page to go along.
+        p.el(BOXES.url).value = 'https://other.example.test/';
+        await p.click('#btnSaveSettings');
+        const later = p.calls('POST', CONFIG).at(-1).body;
+        assert.deepEqual(later.SmsGatewayHeaders, ['Authorization: (saved)', 'X-Example: (saved)']);
+        assert(!JSON.stringify(later).includes('sample'));
+        assert.equal(p.el('#smsSaveError').textContent, pt[S + 'sms_headers_reenter']);
+    });
+}
+
+test('a save that carried no typed header value reads nothing back', async () => {
+    const p = adminPage({config: SMS_CONFIG});
+    await p.openSettings();
+    await p.click('#btnSaveSettings');
+    assert.equal(p.reads.config, 2);
+    assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Account: (saved)');
+});
+
+test('a header box edited while the save or its read-back is on its way keeps the edit', async () => {
+    let p;
+    const edit = () => { p.el(BOXES.headers).value = 'X-Example: newer'; };
+    // Edited before the save answered: nothing is masked or read back.
+    p = adminPage({config: SMS_CONFIG, routes: {[`POST ${CONFIG}`]: () => { edit(); return {status: 200}; }}});
+    await p.openSettings();
+    p.el(BOXES.headers).value = 'X-Example: sample';
+    await p.click('#btnSaveSettings');
+    assert.equal(p.el(BOXES.headers).value, 'X-Example: newer');
+    assert.equal(p.reads.config, 2);
+    // Edited while the saved headers were being read back: the read does
+    // not overwrite the edit.
+    p = adminPage({config: SMS_CONFIG, onRead: count => { if (count === 3) edit(); }});
+    await p.openSettings();
+    p.el(BOXES.headers).value = 'X-Example: sample';
+    await p.click('#btnSaveSettings');
+    assert.equal(p.reads.config, 3);
+    assert.equal(p.el(BOXES.headers).value, 'X-Example: newer');
+});
+
+test('when the read after a save fails, the box hides the typed values the way the server does', async () => {
+    const p = adminPage({config: SMS_CONFIG, readFails: [3]});
+    await p.openSettings();
+    p.el(BOXES.headers).value = 'Authorization: (saved)\n X-Example : sample \nBroken\nX-Empty:';
+    await p.click('#btnSaveSettings');
+    assert.equal(p.reads.config, 3);
+    assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Example: (saved)');
+    assert.equal(p.el('#saveStatus').textContent, '✓ Saved');
+});
+
+test('the test keeps the saved private-address setting, and a different box on screen waits for Save Settings', async () => {
+    const p = adminPage({config: {...SMS_CONFIG, AllowPrivateNotificationTargets: true}, language: 'pt', routes: {
+        [`POST ${SMS_TEST}`]: [{status: 200, body: {sent: true, statusCode: 202}}],
+    }});
+    await p.openSettings();
+    assert.equal(p.el('#cfgAllowPrivateNotifTargets').checked, true);
+    // Another tab saved the switch off; this page still shows it on.
+    p.stored.AllowPrivateNotificationTargets = false;
+    p.el('#cfgSmsTestPhone').value = '+14155550123';
+    await p.click('#btnTestSms');
+    assert.deepEqual(p.paths(), [], 'nothing is saved or sent');
+    assert.equal(p.stored.AllowPrivateNotificationTargets, false);
+    assert.equal(p.el('#smsTestResult').textContent, '✗ ' + pt[S + 'sms_test_private_unsaved']);
+    assert.notEqual(pt[S + 'sms_test_private_unsaved'], en[S + 'sms_test_private_unsaved']);
+    // Once the box matches what is saved, the test goes ahead and leaves the
+    // setting alone.
+    p.el('#cfgAllowPrivateNotifTargets').checked = false;
+    await p.click('#btnTestSms');
+    assert.deepEqual(p.paths(), [`POST ${CONFIG}`, `POST ${SMS_TEST}`]);
+    assert.equal(p.calls('POST', CONFIG)[0].body.AllowPrivateNotificationTargets, false);
+    assert.equal(p.el('#smsTestResult').textContent, '✓ ' + pt[S + 'sms_test_sent'] + ' (HTTP 202)');
+});
+
+test('a cached admin page without the recovery and SMS boxes still loads, and Save keeps their saved values', async () => {
+    const config = {...SMS_CONFIG, PasswordRecoverySecondChannel: 'Required', SmsGatewayHeaders: ['Authorization: (saved)']};
+    const p = adminPage({config, missing: NEW_IDS});
+    await p.openSettings();
+    await p.click('#btnSaveSettings');
+    assert.equal(p.calls('POST', CONFIG).length, 1);
+    const saved = p.calls('POST', CONFIG)[0].body;
+    for (const key of Object.keys(SMS_CONFIG).filter(k => k !== 'AllowPrivateNotificationTargets')) {
+        assert.deepEqual(saved[key], config[key], key);
+    }
+    assert.equal(p.reads.config, 2, 'no header box, nothing to read back');
+    assert.equal(p.el('#saveStatus').textContent, '✓ Saved');
+});
+
+test('a test refused over an SMS limit says how long to wait and holds the button for that number and those limits', async () => {
+    const p = adminPage({config: SMS_CONFIG, language: 'pt', routes: {
+        [`POST ${SMS_TEST}`]: [{status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 7170}}],
+    }});
+    await p.openSettings();
+    const phone = p.el('#cfgSmsTestPhone');
+    const button = p.el('#btnTestSms');
+    phone.value = '+14155550123';
+    await p.click('#btnTestSms');
+    assert.equal(p.el('#smsTestResult').textContent, '✗ ' + pt[S + 'sms_test_wait'].replace('{minutes}', '120'));
+    assert.equal(button.disabled, true);
+    // A held click sends nothing.
+    await p.click('#btnTestSms');
+    assert.equal(p.calls('POST', SMS_TEST).length, 1);
+    // Another number may still fit its own daily limit: the server decides.
+    phone.value = '+14155550199';
+    await phone.fire('input');
+    assert.equal(button.disabled, false);
+    phone.value = '+1 (415) 555-0123';
+    await phone.fire('input');
+    assert.equal(button.disabled, true, 'the same number, written another way');
+    // So may a changed limit.
+    for (const box of [BOXES.perPhone, BOXES.global]) {
+        p.el(box).value = '9';
+        await p.el(box).fire('input');
+        assert.equal(button.disabled, false, box);
+        p.el(box).value = box === BOXES.perPhone ? '4' : '40';
+        await p.el(box).fire('input');
+        assert.equal(button.disabled, true, box);
+    }
+    // The wait ends when the server said.
+    const timer = p.timers.find(t => t.ms === 7170 * 1000 && !t.cleared);
+    assert(timer, 'a timer ends the wait');
+    timer.fn();
+    assert.equal(button.disabled, false);
+});
+
+test('a limit without a wait keeps the plain text and the button, and a limit set to 0 says so', async () => {
+    for (const [config, body, key] of [
+        [SMS_CONFIG, {message: 'Send limit reached.'}, 'sms_test_limit'],
+        [SMS_CONFIG, {message: 'Send limit reached.', retryAfterSeconds: 0}, 'sms_test_limit'],
+        [{...SMS_CONFIG, SmsPerPhonePerDay: 0}, {message: 'Send limit reached.', retryAfterSeconds: 86400}, 'sms_test_limit_zero'],
+        [{...SMS_CONFIG, SmsGlobalPerDay: 0}, {message: 'Send limit reached.', retryAfterSeconds: 86400}, 'sms_test_limit_zero'],
+    ]) {
+        const p = adminPage({config, language: 'pt', routes: {[`POST ${SMS_TEST}`]: [{status: 429, body}]}});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        await p.click('#btnTestSms');
+        assert.equal(p.el('#smsTestResult').textContent, '✗ ' + pt[S + key], JSON.stringify(body));
+        assert.equal(p.el('#btnTestSms').disabled, false);
+    }
+});
+
+test('a number box keeps its saved value unless it holds a whole number', async () => {
+    // [typed, saved per-phone limit (saved 4, at least 0), saved lifetime (saved 7, 1 to 30)]
+    const cases = [
+        ['0.9', 4, 7], ['1e2', 100, 30], ['12abc', 4, 7], ['2147483648', 4, 7], ['', 4, 7],
+        [' 7 ', 7, 7], ['0x10', 4, 7], ['Infinity', 4, 7], ['-1', 0, 1], ['3.0', 3, 3],
+    ];
+    for (const [typed, perPhone, ttl] of cases) {
+        const p = adminPage({config: SMS_CONFIG});
+        await p.openSettings();
+        p.el(BOXES.perPhone).value = typed;
+        p.el(BOXES.ttl).value = typed;
+        await p.click('#btnSaveSettings');
+        const saved = p.calls('POST', CONFIG)[0].body;
+        assert.equal(saved.SmsPerPhonePerDay, perPhone, JSON.stringify(typed));
+        assert.equal(saved.RecoveryCodeTtlMinutes, ttl, JSON.stringify(typed));
     }
 });
 
@@ -506,6 +770,69 @@ test('an import names the SMS gateway it left off in the page language and reloa
     assert.equal(p.el(BOXES.url).value, 'https://imported.example.test/');
 });
 
+const IMPORT = 'TwoFactorAuth/Config/Import';
+
+test('an import carries the session, follows the step-up prompt, and leaves no passphrase behind', async () => {
+    let calls = 0;
+    const p = adminPage({config: SMS_CONFIG, language: 'pt', routes: {
+        [`POST ${IMPORT}`]: (body, server) => {
+            calls++;
+            assert.deepEqual(body, {envelope: '{"version":1}', passphrase: 'correct horse'});
+            if (calls === 1) return {status: 403, body: PROOF_REQUIRED};
+            server.stored = {...server.stored, SmsGatewayEnabled: false};
+            return {status: 200, body: {ok: true, warnings: [SMS_OFF]}};
+        },
+    }});
+    await p.openSettings();
+    const before = p.paths().length;
+    p.el('#importEnvelope').value = '{"version":1}';
+    p.el('#importPassphrase').value = 'correct horse';
+    // The import handler waits for the prompt this test answers, so the
+    // click is not awaited until then.
+    const clicked = p.el('#btnImportConfig').fire('click');
+    await settle();
+    assert.equal(p.el('#importPassphrase').value, '', 'the passphrase leaves the box once the request is built');
+    assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true, 'the 403 opens the step-up prompt');
+    await p.proveStepUp();
+    await clicked;
+    await settle();
+    assert.deepEqual(p.paths().slice(before), [`POST ${IMPORT}`, `POST ${VERIFY}`, `POST ${IMPORT}`]);
+    for (const sent of p.calls('POST', IMPORT)) {
+        assert.equal(sent.hasAuth, true, 'the session header goes with the import, and with its replay');
+        assert.equal(sent.json, true);
+    }
+    // The result box itself is the status region (admin.html); only a
+    // failure inside it is an alert.
+    const result = p.el('#importResult').innerHTML;
+    assert(result.startsWith('<span style="color:#5cb85c">' + pt['tfa.admin.import_applied'] + '</span>'), result);
+    assert(!result.includes('role="alert"'));
+    assert(result.includes('<li>' + pt['tfa.admin.import_sms_disabled'] + '</li>'));
+    // The tab, the prompt's own read of the factors it offers, and the
+    // settings again after the import.
+    assert.equal(p.reads.config, 3, 'the settings are read again after the import');
+    assert.equal(p.el('#cfgSmsGatewayEnabled').checked, false);
+});
+
+test('a refused or failed import is announced as an alert and leaves no passphrase behind', async () => {
+    for (const route of [[{status: 400, body: {message: 'Wrong passphrase.'}}], () => { throw new Error('offline'); }]) {
+        const p = adminPage({config: SMS_CONFIG, routes: {[`POST ${IMPORT}`]: route}});
+        await p.openSettings();
+        p.el('#importEnvelope').value = '{"version":1}';
+        p.el('#importPassphrase').value = 'wrong horse';
+        await p.click('#btnImportConfig');
+        assert.equal(p.el('#importPassphrase').value, '');
+        const result = p.el('#importResult').innerHTML;
+        assert(result.startsWith('<span role="alert" '), result);
+        assert.equal(p.reads.config, 1, 'nothing changed, nothing to read again');
+    }
+    // Nothing pasted: nothing is sent, and the passphrase stays for the next try.
+    const p = adminPage({config: SMS_CONFIG});
+    p.el('#importPassphrase').value = 'correct horse';
+    await p.click('#btnImportConfig');
+    assert.deepEqual(p.paths(), []);
+    assert.equal(p.el('#importPassphrase').value, 'correct horse');
+});
+
 test('the second check and the SMS gateway sit right after the password recovery switch', () => {
     const at = marker => {
         const index = adminHtml.indexOf(marker);
@@ -528,6 +855,8 @@ test('the second check and the SMS gateway sit right after the password recovery
     assert.match(adminHtml, /<textarea id="cfgSmsGatewayHeaders" class="tfa-input"/);
     assert.match(adminHtml, /<div class="tfa-note warn" id="smsGetWarning" style="display:none;/);
     assert.match(adminHtml, /<div class="tfa-note warn" id="smsSaveError" role="alert" style="display:none;/);
+    // [#374] The import result is a live region, so its outcome is read out.
+    assert.match(adminHtml, /<div id="importResult" role="status" /);
 });
 
 test('the gated SMS and phone routes are only called through the step-up helper', () => {
