@@ -258,20 +258,21 @@ public sealed partial class RecoveryChannelTests : IDisposable
     [Fact]
     public async Task Phone_changes_need_step_up_and_confirmation_is_single_use()
     {
+        InstallPasswordProvider();
         _config.EmailOtpEnabled = true;
         _config.SetUserEmail(_user.Id.ToString("N"), "test@example.test");
         Assert.Equal(403, Status(await _api.LinkPhone(new() { Phone = Number })));
         Assert.Equal(0, _handler.Calls);
         var proof = _challenges.MintUserStepUpToken(_user.Id);
-        Assert.Equal(200, Status(await _api.LinkPhone(new() { Phone = Number, StepUpToken = proof })));
+        Assert.Equal(200, Status(await _api.LinkPhone(new() { Phone = Number, CurrentPassword = "correct", StepUpToken = proof })));
         Assert.Null((await _store.GetUserDataAsync(_user.Id)).RecoveryPhoneVerifiedAt);
         var code = _handler.Code;
         Assert.Equal(200, Status(await _api.ConfirmPhone(new() { Code = code })));
         Assert.Equal(400, Status(await _api.ConfirmPhone(new() { Code = code })));
         Assert.Equal(Number, (await _store.GetUserDataAsync(_user.Id)).RecoveryPhone);
-        Assert.Equal(403, Status(await _api.LinkPhone(new() { Phone = Other, StepUpToken = proof })));
+        Assert.Equal(403, Status(await _api.LinkPhone(new() { Phone = Other, CurrentPassword = "correct", StepUpToken = proof })));
         Assert.Equal(403, Status(await _api.RemovePhone(new())));
-        Assert.Equal(200, Status(await _api.RemovePhone(new() { StepUpToken = _challenges.MintUserStepUpToken(_user.Id) })));
+        Assert.Equal(200, Status(await _api.RemovePhone(new() { CurrentPassword = "correct", StepUpToken = _challenges.MintUserStepUpToken(_user.Id) })));
         Assert.Null((await _store.GetUserDataAsync(_user.Id)).RecoveryPhoneVerifiedAt);
     }
 

@@ -45,6 +45,7 @@ public sealed partial class RecoveryChannelTests
     [InlineData("remove")]
     [InlineData("email")]
     [InlineData("unlink")]
+    [InlineData("telegram")]
     public async Task Recovery_contacts_without_factors_require_a_password(string action)
     {
         InstallPasswordProvider();
@@ -56,6 +57,7 @@ public sealed partial class RecoveryChannelTests
         {
             "phone" => await _api.LinkPhone(new() { Phone = Other }),
             "remove" => await _api.RemovePhone(new()),
+            "telegram" => await _api.LinkTelegram(new() { ChatId = "4242" }),
             "email" => await _api.SetMyEmail(new() { Email = "other@example.test" }),
             _ => await _api.UnlinkTelegram(),
         };
@@ -67,14 +69,32 @@ public sealed partial class RecoveryChannelTests
         Assert.Equal(Number, (await _store.GetUserDataAsync(_user.Id)).RecoveryPhone);
     }
 
-    [Fact]
-    public async Task Recovery_contacts_override_optional_step_up_when_a_factor_exists()
+    [Theory]
+    [InlineData(SelfServiceStepUpMode.Off, true, false)]
+    [InlineData(SelfServiceStepUpMode.UserChoice, false, false)]
+    [InlineData(SelfServiceStepUpMode.UserChoice, true, true)]
+    [InlineData(SelfServiceStepUpMode.Forced, false, true)]
+    public async Task Password_prompt_tracks_the_ordinary_gate_without_consuming_a_token(
+        SelfServiceStepUpMode mode, bool optedIn, bool needsFactor)
     {
-        _config.SelfServiceStepUpMode = SelfServiceStepUpMode.Off;
-        _config.EmailOtpEnabled = true;
+        var provider = InstallPasswordProvider();
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Required;
+        _config.SelfServiceStepUpMode = mode;
         _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
-        Assert.Equal(403, Status(await _api.RemovePhone(new())));
-        Assert.Equal(200, Status(await _api.RemovePhone(new() { StepUpToken = _challenges.MintUserStepUpToken(_user.Id) })));
+        await _store.MutateAsync(_user.Id, row => row.RequireStepUpForChanges = optedIn);
+        var token = _challenges.MintUserStepUpToken(_user.Id);
+        foreach (var password in new[] { null, "wrong" })
+        {
+            var body = ErrorBody(await _api.RemovePhone(new() { CurrentPassword = password, StepUpToken = token }), 403);
+            Assert.Equal("Enter your current password to change recovery contacts.", body.GetProperty("message").GetString());
+            Assert.True(body.GetProperty("stepUpRequired").GetBoolean());
+            Assert.True(body.GetProperty("passwordRequired").GetBoolean());
+            Assert.Equal(needsFactor, body.TryGetProperty("twoFactorRequired", out var factor));
+            if (needsFactor) Assert.True(factor.GetBoolean());
+        }
+        Assert.Equal(200, Status(await _api.RemovePhone(new() { CurrentPassword = "correct", StepUpToken = token })));
+        Assert.Equal(!needsFactor, _challenges.ConsumeUserStepUpToken(token, _user.Id));
+        Assert.Equal(2, provider.Checks);
     }
 
     [Theory]
@@ -208,7 +228,12 @@ public sealed partial class RecoveryChannelTests
         Assert.False(_reset.ValidateToken(oldLink));
         for (var i = 0; i < 4; i++)
             Assert.Equal(403, Status(await _api.RemovePhone(new() { CurrentPassword = "wrong" })));
-        Assert.Equal(429, Status(await _api.LinkPhone(new() { Phone = Other, CurrentPassword = "correct" })));
+        var limit = ErrorBody(await _api.LinkPhone(new() { Phone = Other, CurrentPassword = "correct" }), 429);
+        Assert.Equal("Too many password attempts.", limit.GetProperty("message").GetString());
+        Assert.InRange(limit.GetProperty("retryAfterSeconds").GetInt32(), 1, 900);
+        Assert.True(limit.GetProperty("stepUpRequired").GetBoolean());
+        Assert.True(limit.GetProperty("passwordRequired").GetBoolean());
+        Assert.False(limit.TryGetProperty("twoFactorRequired", out _));
         Assert.Equal(5, builtin.Checks);
         Assert.Equal(3, _user.InvalidLoginAttemptCount);
         await _users.DidNotReceiveWithAnyArgs().AuthenticateUser(default!, default!, default!, false);
@@ -222,12 +247,18 @@ public sealed partial class RecoveryChannelTests
         var builtin = InstallPasswordProvider();
         _config.EmailOtpEnabled = true;
         _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
-        _config.SelfServiceStepUpMode = SelfServiceStepUpMode.Off;
-        Assert.Equal(403, Status(await _api.RemovePhone(new() { CurrentPassword = "correct" })));
-        Assert.Equal(0, builtin.Checks);
+        _config.SelfServiceStepUpMode = SelfServiceStepUpMode.Forced;
+        var factor = ErrorBody(await _api.RemovePhone(new() { CurrentPassword = "correct" }), 403);
+        Assert.True(factor.GetProperty("twoFactorRequired").GetBoolean());
+        Assert.False(factor.TryGetProperty("passwordRequired", out _));
+        Assert.Equal(1, builtin.Checks);
         await _users.DidNotReceiveWithAnyArgs().AuthenticateUser(default!, default!, default!, false);
         _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
+        Assert.Equal(403, Status(await _api.UnlinkTelegram()));
+        Assert.Equal(200, Status(await _api.UnlinkTelegram(stepUpToken: _challenges.MintUserStepUpToken(_user.Id))));
+        _config.SelfServiceStepUpMode = SelfServiceStepUpMode.Off;
         Assert.Equal(200, Status(await _api.UnlinkTelegram()));
+        Assert.Equal(1, builtin.Checks);
     }
 
     [Fact]
@@ -293,22 +324,39 @@ public sealed partial class RecoveryChannelTests
         Assert.Equal(Number, (await _store.GetUserDataAsync(_user.Id)).RecoveryPhone);
     }
 
-    [Fact]
-    public async Task Telegram_unlink_accepts_json_proof_and_keeps_the_bodyless_delete()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Telegram_unlink_requires_the_password_in_json_on_both_routes(bool delete)
     {
-        using var server = new PasskeyDisableSaveApi();
+        var provider = InstallPasswordProvider();
+        using var server = new PasskeyDisableSaveApi(_host, _user.Id);
         server.Config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.WhenAvailable;
-        using var probe = await server.Client.DeleteAsync("/TwoFactorAuth/Telegram");
-        Assert.Equal(HttpStatusCode.Forbidden, probe.StatusCode);
-        Assert.True((await probe.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("passwordUnavailable").GetBoolean());
-
         server.Config.EmailOtpEnabled = true;
         server.Config.SetUserEmail(server.Admin.ToString("N"), "owner@example.test");
+        server.Users.GetUserById(server.Admin).Returns(_user);
         await server.Store.MutateAsync(server.Admin, d => d.TelegramChatId = "4242");
-        using var unlink = await server.Client.PostAsJsonAsync("/TwoFactorAuth/Telegram/Unlink",
-            new { StepUpToken = server.Challenges.MintUserStepUpToken(server.Admin) });
+        var path = delete ? "/TwoFactorAuth/Telegram" : "/TwoFactorAuth/Telegram/Unlink";
+        var method = delete ? HttpMethod.Delete : HttpMethod.Post;
+        using var initial = new HttpRequestMessage(method, path);
+        using var probe = await server.Client.SendAsync(initial);
+        Assert.Equal(HttpStatusCode.Forbidden, probe.StatusCode);
+        var body = await probe.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(body.GetProperty("passwordRequired").GetBoolean());
+        Assert.True(body.GetProperty("twoFactorRequired").GetBoolean());
+        var proof = server.Challenges.MintUserStepUpToken(server.Admin);
+        using var first = new HttpRequestMessage(method, path) { Content = JsonContent.Create(new { StepUpToken = proof }) };
+        using var denied = await server.Client.SendAsync(first);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Equal("4242", (await server.Store.GetUserDataAsync(server.Admin)).TelegramChatId);
+        using var retry = new HttpRequestMessage(method, path)
+        {
+            Content = JsonContent.Create(new { CurrentPassword = "correct", StepUpToken = proof }),
+        };
+        using var unlink = await server.Client.SendAsync(retry);
         Assert.Equal(HttpStatusCode.OK, unlink.StatusCode);
         Assert.Empty((await server.Store.GetUserDataAsync(server.Admin)).TelegramChatId);
+        Assert.Equal(1, provider.Checks);
     }
 
     [Fact]

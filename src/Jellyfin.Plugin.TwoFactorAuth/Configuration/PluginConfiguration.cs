@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Xml.Serialization;
 using MediaBrowser.Model.Plugins;
 
@@ -563,6 +564,17 @@ public class PluginConfiguration : BasePluginConfiguration
     // serializes plugin config as XML and XmlSerializer cannot handle Dictionary.
     public List<UserEmailEntry> UserEmails { get; set; } = new();
 
+    // A request can span both the creation and removal of a mailbox.
+    // Track empty slots in memory for the lifetime of those requests.
+    internal ImmutableDictionary<string, Guid> EmptyMailboxVersions { get; set; }
+        = ImmutableDictionary.Create<string, Guid>(StringComparer.OrdinalIgnoreCase);
+
+    internal (string Email, Guid Version) MailboxSnapshot(string userId)
+    {
+        var entry = FindUserEmail(userId);
+        return (entry?.Email ?? string.Empty, entry?.Version ?? EmptyMailboxVersions.GetValueOrDefault(userId));
+    }
+
     internal UserEmailEntry? FindUserEmail(string userId)
         => UserEmails.FirstOrDefault(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
 
@@ -577,6 +589,11 @@ public class PluginConfiguration : BasePluginConfiguration
         if (!string.IsNullOrEmpty(email))
         {
             updated.Add(new UserEmailEntry { UserId = userId, Email = email });
+            EmptyMailboxVersions = EmptyMailboxVersions.Remove(userId);
+        }
+        else
+        {
+            EmptyMailboxVersions = EmptyMailboxVersions.SetItem(userId, Guid.NewGuid());
         }
 
         UserEmails = updated;

@@ -154,6 +154,14 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             {
                 // Only the same account and mailbox retain outstanding reset links.
                 var previous = before.UserEmails.ToLookup(entry => entry.UserId, StringComparer.OrdinalIgnoreCase);
+                var empty = before.EmptyMailboxVersions;
+                var retained = replacement.UserEmails.Select(entry => entry.UserId)
+                    .Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var removed in previous.Where(group => !string.IsNullOrEmpty(group.Key) && !retained.Contains(group.Key)))
+                {
+                    empty = empty.SetItem(removed.Key, Guid.NewGuid());
+                }
+                replacement.EmptyMailboxVersions = empty.RemoveRange(retained);
                 foreach (var mailbox in replacement.UserEmails)
                 {
                     var existing = previous[mailbox.UserId].FirstOrDefault();

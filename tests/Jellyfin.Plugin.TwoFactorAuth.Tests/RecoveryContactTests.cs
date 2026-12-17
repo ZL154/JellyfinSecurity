@@ -23,7 +23,7 @@ public sealed partial class RecoveryChannelTests
     [InlineData("telegram")]
     [InlineData("recovery")]
     [InlineData("last")]
-    public async Task Contact_proof_uses_the_available_factor_even_when_exchanging_the_last_code(string method)
+    public async Task A_factor_token_never_replaces_the_password_when_ordinary_step_up_is_off(string method)
     {
         var builtin = InstallPasswordProvider();
         _config.EmailOtpEnabled = method == "telegram";
@@ -47,11 +47,72 @@ public sealed partial class RecoveryChannelTests
 
         var proof = Body(await _api.UserStepUpCodeVerify(new() { Code = code })).GetProperty("stepUpToken").GetString();
         Assert.False(string.IsNullOrEmpty(proof));
-        Assert.Equal(200, Status(await _api.RemovePhone(new() { StepUpToken = proof })));
-        Assert.Equal(403, Status(await _api.RemovePhone(new() { StepUpToken = proof })));
-        var password = await _api.RemovePhone(new() { CurrentPassword = "correct" });
-        Assert.Equal(method == "last" ? 200 : 403, Status(password));
-        Assert.Equal(method == "last" ? 1 : 0, builtin.Checks);
+        var challenge = ErrorBody(await _api.RemovePhone(new() { StepUpToken = proof }), 403);
+        Assert.True(challenge.GetProperty("passwordRequired").GetBoolean());
+        Assert.False(challenge.TryGetProperty("twoFactorRequired", out _));
+        Assert.Equal(200, Status(await _api.RemovePhone(new() { CurrentPassword = "correct", StepUpToken = proof })));
+        Assert.True(_challenges.ConsumeUserStepUpToken(proof, _user.Id));
+        Assert.Equal(1, builtin.Checks);
+    }
+
+    [Fact]
+    public async Task Password_failures_leave_the_recovery_code_and_step_up_budget_untouched()
+    {
+        InstallPasswordProvider();
+        _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
+        const string code = "ABCDE-FGHIJ";
+        await _store.MutateAsync(_user.Id, row => row.RecoveryCodes.Add(new()
+        {
+            Hash = RecoveryCodeService.HashCodeV2(RecoveryCodeService.NormalizeForCompare(code)),
+        }));
+        for (var i = 0; i < 15; i++)
+        {
+            var body = ErrorBody(await _api.RemovePhone(new() { Code = "invalid" }), 403);
+            Assert.True(body.GetProperty("passwordRequired").GetBoolean());
+        }
+        foreach (var password in new[] { null, "wrong" })
+        {
+            var body = ErrorBody(await _api.RemovePhone(new() { Code = code, CurrentPassword = password }), 403);
+            Assert.True(body.GetProperty("twoFactorRequired").GetBoolean());
+            Assert.True(body.GetProperty("passwordRequired").GetBoolean());
+        }
+        var before = await _store.GetUserDataAsync(_user.Id);
+        Assert.Equal(0, before.FailedAttemptCount);
+        Assert.False(Assert.Single(before.RecoveryCodes).Used);
+        Assert.Equal(200, Status(await _api.RemovePhone(new() { Code = code, CurrentPassword = "correct" })));
+        Assert.True(Assert.Single((await _store.GetUserDataAsync(_user.Id)).RecoveryCodes).Used);
+    }
+
+    [Fact]
+    public async Task Off_step_up_alone_does_not_satisfy_the_password_requirement_at_confirmation()
+    {
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
+        _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
+        var token = _challenges.MintUserStepUpToken(_user.Id);
+        Assert.Equal(200, Status(await _api.LinkPhone(new() { Phone = Number, StepUpToken = token })));
+        Assert.False(_challenges.ConsumeUserStepUpToken(token, _user.Id));
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Required;
+        var error = ErrorBody(await _api.ConfirmPhone(new() { Code = _handler.Code, CurrentPassword = "correct" }), 403);
+        Assert.True(error.GetProperty("restartRequired").GetBoolean());
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
+        Assert.Equal(400, Status(await _api.ConfirmPhone(new() { Code = _handler.Code })));
+    }
+
+    [Fact]
+    public async Task Email_prompt_preserves_the_oidc_bypass_safeguard_when_step_up_is_off()
+    {
+        InstallPasswordProvider();
+        _config.WelcomeEmailEnabled = false;
+        _config.SelfServiceStepUpMode = SelfServiceStepUpMode.Off;
+        _config.OidcProviders.Add(new() { Enabled = true, BypassPluginTwoFa = true });
+        _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
+        const string next = "next@example.test";
+        var challenge = ErrorBody(await _api.SetMyEmail(new() { Email = next }), 403);
+        Assert.True(challenge.GetProperty("passwordRequired").GetBoolean());
+        Assert.True(challenge.GetProperty("twoFactorRequired").GetBoolean());
+        var token = _challenges.MintUserStepUpToken(_user.Id);
+        Assert.Equal(200, Status(await _api.SetMyEmail(new() { Email = next, CurrentPassword = "correct", StepUpToken = token })));
+        Assert.False(_challenges.ConsumeUserStepUpToken(token, _user.Id));
     }
 
     [Theory]
@@ -61,6 +122,7 @@ public sealed partial class RecoveryChannelTests
     public async Task Unavailable_password_never_starts_a_login(string reason)
     {
         var builtin = InstallPasswordProvider();
+        _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
         if (reason == "empty") _user.Password = null;
         if (reason == "external") _user.AuthenticationProviderId = "external";
         if (reason == "unknown-first")
@@ -76,8 +138,9 @@ public sealed partial class RecoveryChannelTests
             var body = ErrorBody(await _api.RemovePhone(new() { CurrentPassword = input }), 403);
             Assert.True(body.GetProperty("stepUpRequired").GetBoolean());
             Assert.True(body.GetProperty("passwordUnavailable").GetBoolean());
+            Assert.False(body.TryGetProperty("twoFactorRequired", out _));
             Assert.False(body.TryGetProperty("passwordRequired", out _));
-            Assert.Equal("Add a sign-in factor or ask your administrator to change recovery contacts.", body.GetProperty("message").GetString());
+            Assert.Equal("Ask your administrator to change recovery contacts.", body.GetProperty("message").GetString());
         }
 
         Assert.Equal(0, builtin.Checks);

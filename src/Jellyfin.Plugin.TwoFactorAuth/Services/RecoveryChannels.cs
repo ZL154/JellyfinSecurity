@@ -154,13 +154,22 @@ public sealed class RecoveryChannels
         return result;
     }
 
-    internal Task ClearAsync(Guid id) => _store.MutateAsync(id, user =>
+    internal Task<bool> TryClearAsync(Guid id, bool passwordVerified) => _store.TryMutateAsync(id, user =>
+    {
+        if (RequiresRestart(passwordVerified)) return false;
+        ClearPhone(id, user);
+        return true;
+    });
+
+    internal Task ClearAsync(Guid id) => _store.MutateAsync(id, user => ClearPhone(id, user));
+
+    private void ClearPhone(Guid id, UserTwoFactorData user)
     {
         _pending.TryRemove(id, out _);
         user.RecoveryPhoneVersion = Guid.NewGuid();
         user.RecoveryPhone = string.Empty;
         user.RecoveryPhoneVerifiedAt = null;
-    });
+    }
 
     // A confirmed private Telegram chat has a positive, stable user ID.
     // Groups, channels and public handles remain ineligible for recovery.
