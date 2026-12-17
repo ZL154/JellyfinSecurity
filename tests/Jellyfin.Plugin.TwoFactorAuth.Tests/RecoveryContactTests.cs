@@ -1,5 +1,7 @@
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Services;
 using MediaBrowser.Controller.Authentication;
@@ -207,5 +209,23 @@ public sealed partial class RecoveryChannelTests
         await Save("Owner@example.test");
         Assert.False(_reset.ValidateToken(link));
         Assert.Equal("Owner@example.test", Plugin.Instance.Configuration.GetUserEmail(id));
+    }
+
+    [Fact]
+    public async Task Completion_locks_are_bounded_across_distinct_accounts()
+    {
+        _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
+        for (var i = 0; i < 80; i++)
+        {
+            var account = new User($"user{i}", "provider", "reset");
+            _users.GetUserById(account.Id).Returns(account);
+            Assert.True(await _reset.CompleteResetAsync(_reset.IssueToken(account.Id), "changed"));
+        }
+
+        var field = typeof(PasswordResetService).GetField("_completions", BindingFlags.Instance | BindingFlags.NonPublic);
+        var stripes = Assert.IsType<SemaphoreSlim[]>(field!.GetValue(_reset));
+        Assert.Equal(64, stripes.Length);
+        Assert.Equal(64, stripes.Distinct().Count());
+        Assert.All(stripes, gate => Assert.Equal(1, gate.CurrentCount));
     }
 }

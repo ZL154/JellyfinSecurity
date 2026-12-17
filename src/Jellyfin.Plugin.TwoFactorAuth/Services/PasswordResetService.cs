@@ -42,7 +42,9 @@ public class PasswordResetService
 
     // tokenHash(hex) -> entry.
     private readonly ConcurrentDictionary<string, Entry> _tokens = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _completions = new();
+    // Fixed for the lifetime of the service. Colliding accounts queue on
+    // the same stripe, always acquired before the individual link gate.
+    private readonly SemaphoreSlim[] _completions = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly RateLimiter _ipLimiter = new();
     private readonly RateLimiter _idLimiter = new();
 
@@ -302,7 +304,7 @@ public class PasswordResetService
         if (rawToken is not { Length: TokenBytes * 2 } || string.IsNullOrEmpty(newPassword)) return false;
         var key = Hash(rawToken);
         if (!_tokens.TryGetValue(key, out var entry)) return false;
-        var gate = _completions.GetOrAdd(entry.UserId, _ => new SemaphoreSlim(1, 1));
+        var gate = _completions[(uint)entry.UserId.GetHashCode() % _completions.Length];
         await gate.WaitAsync().ConfigureAwait(false);
         try
         {
