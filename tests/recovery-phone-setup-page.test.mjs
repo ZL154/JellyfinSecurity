@@ -19,11 +19,13 @@ const tr = key => {
 // defines it: its named functions and the phone card's state variables.
 function pageFunction(name) {
     const found = setup.match(new RegExp(`\\n( *)(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\1\\}`));
-    assert(found, `setup.html must define ${name}`);
-    return found[0].trim();
+    return found ? found[0].trim() : null;
 }
-const phoneVariables = setup.match(/\n {8}var phone\w+ = [^\n]*;/g);
+const phoneVariables = setup.match(/\n {8}var (?:phone|tfaPrompt)\w+ = [^\n]*;/g);
 assert(phoneVariables && phoneVariables.length >= 3, 'setup.html declares the phone card state');
+// Only the ids the markup declares exist: like a browser, the stub DOM
+// gives null for any other.
+const declared = new Set([...setup.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
 
 const FUNCTIONS = [
     'api', 'escapeHtml', 'mutateWithStepUp', 'tfaPromptForPassword', 'unlinkTelegram',
@@ -31,6 +33,30 @@ const FUNCTIONS = [
     'renderPhone', 'holdPhoneSend', 'refreshPhoneSend', 'phoneSendErrorText', 'sendPhoneCode',
     'confirmPhoneCode', 'removePhone', 'restartRequired', 'restartRequiredText', 'saveEmail',
     'confirmTelegramCode', 'conflictText', 'loadTelegram', 'unlinkTelegramClicked',
+    'sendTelegramCode', 'showSavedEmail', 'unexpectedAnswer', 'unexpectedText', 'showsResult',
+];
+// A function the page lacks fails the tests that call it, and the check
+// below, instead of the whole file.
+const missing = FUNCTIONS.filter(name => !pageFunction(name));
+const pageCode = phoneVariables.join('\n') + '\n' + FUNCTIONS.map(pageFunction).filter(Boolean).join('\n');
+
+// The statement that binds a control, as setup.html writes it: one line
+// naming the handler, or a function block closed at the same indentation.
+function binding(id, type) {
+    const start = new RegExp(`\\n( *)document\\.getElementById\\('${id}'\\)\\.addEventListener\\('${type}', `);
+    const at = start.exec(setup);
+    if (!at) return null;
+    const from = at.index + 1;
+    const lineEnd = setup.indexOf('\n', from);
+    const line = setup.slice(from, lineEnd);
+    if (line.trimEnd().endsWith(');')) return line.trim();
+    const close = setup.indexOf(`\n${at[1]}});`, lineEnd);
+    return close < 0 ? null : setup.slice(from, close + at[1].length + 4).trim();
+}
+const BINDINGS = [
+    ['btnSaveEmail', 'click'], ['btnSendTelegram', 'click'], ['btnConfirmTelegram', 'click'],
+    ['btnUnlinkTelegram', 'click'], ['btnSendPhoneCode', 'click'], ['btnConfirmPhone', 'click'],
+    ['btnRemovePhone', 'click'], ['phoneCodeInput', 'keydown'],
 ];
 
 const PASSWORD_REQUIRED = {status: 403, body: {message: 'Enter your current password to change recovery contacts.', stepUpRequired: true, passwordRequired: true}};
@@ -43,6 +69,8 @@ const CONFLICT = {status: 409, body: {message: 'Your settings changed while savi
 const RESTART = {status: 403, body: {message: 'Start the change again to confirm it.', restartRequired: true}};
 const PHONE_SET = {verified: true, phoneMasked: '\u2022\u2022\u2022\u2022 23', smsEnabled: true};
 const NO_PHONE = {verified: false, phoneMasked: '', smsEnabled: true};
+const TELEGRAM_LINKED = {botConfigured: true, linked: true, chatIdMasked: '\u2022\u2022\u202242'};
+const TELEGRAM_FREE = {botConfigured: true, linked: false, chatIdMasked: ''};
 
 function fakeElement(tag = 'div') {
     const listeners = new Map();
@@ -50,9 +78,9 @@ function fakeElement(tag = 'div') {
     const classes = new Set();
     const element = {
         tag, style: {}, textContent: '', innerHTML: '', value: '', disabled: false, removed: false,
-        children: [], focused: 0,
+        children: [], focused: 0, attributes: {},
         classList: {add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c)},
-        setAttribute() {},
+        setAttribute(name, value) { element.attributes[name] = String(value); },
         appendChild(child) { element.children.push(child); return child; },
         remove() { element.removed = true; },
         focus() { element.focused++; },
@@ -97,6 +125,7 @@ function page({answers = [], confirmAnswers = [], publicConfig = {passwordRecove
         document: {
             body,
             getElementById(id) {
+                if (!declared.has(id)) return null;
                 if (!elements.has(id)) elements.set(id, fakeElement());
                 return elements.get(id);
             },
@@ -129,11 +158,19 @@ function page({answers = [], confirmAnswers = [], publicConfig = {passwordRecove
             return {ok: status >= 200 && status < 300, status, json: async () => answer};
         },
     };
-    runInNewContext(phoneVariables.join('\n') + '\n' + FUNCTIONS.map(pageFunction).join('\n'), context);
+    runInNewContext(pageCode, context);
     const el = id => context.document.getElementById(id);
     return {
         context, requests, codePrompts, confirms, logged, touched, el, intervals,
         get refreshes() { return refreshes; },
+        // Runs the page's own statements that bind the contact controls.
+        wire() {
+            for (const [id, type] of BINDINGS) {
+                const statement = binding(id, type);
+                assert(statement, `setup.html binds ${type} on #${id}`);
+                runInNewContext(statement, context);
+            }
+        },
         // The password prompt the page has open, if any.
         prompt() {
             const open = body.children.filter(child => !child.removed);
@@ -396,14 +433,45 @@ test('a Telegram confirmation that has to start again closes the code step', asy
     assert.equal(p.el('telegramChatInput').value, '4242');
 });
 
-test('an email save that raced another change says so and keeps the address', async () => {
-    const p = page({answers: [{status: 409, body: {message: 'Your settings changed while saving. Try again.'}}]});
+test('an email save that raced another change shows what is saved now, apart from the draft', async () => {
+    const p = page({answers: [CONFLICT, {email: 'current@example.org'}]});
     p.el('emailInput').value = 'me@example.org';
     await p.context.saveEmail();
-    assert.deepEqual(p.requests, [{url: '/jf/TwoFactorAuth/Email', method: 'POST', body: {email: 'me@example.org'}}]);
+    assert.deepEqual(p.requests, [
+        {url: '/jf/TwoFactorAuth/Email', method: 'POST', body: {email: 'me@example.org'}},
+        {url: '/jf/TwoFactorAuth/Email', method: 'GET', body: undefined},
+    ]);
     assert.equal(p.el('emailError').textContent, tr('tfa.setup.contact.save_conflict'));
-    assert.equal(p.el('emailInput').value, 'me@example.org');
+    assert.ok(p.el('emailError').classList.contains('show'));
+    assert.equal(p.el('emailInput').value, 'me@example.org', 'the draft stays for review');
+    assert.equal(p.el('emailCurrent').textContent, tr('tfa.setup.contact.email_current').replace('{email}', 'current@example.org'));
+    assert.equal(p.el('emailCurrent').style.display, 'block');
     assert.ok(!p.el('emailSuccess').classList.contains('show'));
+});
+
+test('after an email conflict an empty saved address or a failed read is said plainly', async () => {
+    const none = page({answers: [CONFLICT, {email: ''}]});
+    none.el('emailInput').value = 'me@example.org';
+    await none.context.saveEmail();
+    assert.equal(none.el('emailCurrent').textContent, tr('tfa.setup.contact.email_current_none'));
+
+    for (const answer of [{status: 500, body: {}}, {}, {email: null}]) {
+        const p = page({answers: [CONFLICT, answer]});
+        p.el('emailInput').value = 'me@example.org';
+        await p.context.saveEmail();
+        assert.equal(p.el('emailCurrent').textContent, tr('tfa.setup.contact.email_read_failed'), JSON.stringify(answer));
+        assert.equal(p.el('emailError').textContent, tr('tfa.setup.contact.save_conflict'));
+    }
+});
+
+test('a new email attempt hides the saved address it showed, and a success never shows one', async () => {
+    const p = page({answers: [CONFLICT, {email: 'current@example.org'}, {message: 'Saved.'}]});
+    p.el('emailInput').value = 'me@example.org';
+    await p.context.saveEmail();
+    assert.equal(p.el('emailCurrent').style.display, 'block');
+    await p.context.saveEmail();
+    assert.equal(p.el('emailCurrent').style.display, 'none');
+    assert.equal(p.el('emailSuccess').textContent, tr('tfa.setup.email.saved'));
 });
 
 test('a contact change that also needs a factor asks for the password, then the code, and sends both in one retry', async () => {
@@ -453,7 +521,7 @@ test('a refused combined retry is not tried again and says which proof failed', 
 });
 
 test('the email change proves itself with the current password through the same helper', async () => {
-    const p = page({answers: [PASSWORD_REQUIRED, {}]});
+    const p = page({answers: [PASSWORD_REQUIRED, {message: 'Saved.'}]});
     p.el('emailInput').value = 'me@example.org';
     const done = p.context.saveEmail();
     await settle();
@@ -494,4 +562,236 @@ test('an account whose password the plugin cannot check is told to ask the admin
     assert.equal(p.context.document.body.children.length, 0);
     assert.equal(p.el('telegramError').textContent, tr('tfa.setup.stepup.password_unavailable'));
     assert.notEqual(tr('tfa.setup.stepup.password_unavailable'), PASSWORD_UNAVAILABLE.body.message);
+});
+
+test('every function the tests run is defined by the page', () => {
+    assert.deepEqual(missing, []);
+});
+
+test('an email save answered 2xx without its message is a failure that shows what is saved', async () => {
+    for (const answer of [{}, {message: ''}, {status: 204, body: undefined}]) {
+        const p = page({answers: [answer, {email: 'current@example.org'}]});
+        p.el('emailInput').value = 'me@example.org';
+        await p.context.saveEmail();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Email'], ['GET', '/jf/TwoFactorAuth/Email']], what);
+        assert.equal(p.el('emailError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('emailSuccess').classList.contains('show'));
+        assert.equal(p.el('emailCurrent').textContent, tr('tfa.setup.contact.email_current').replace('{email}', 'current@example.org'));
+        assert.equal(p.el('emailInput').value, 'me@example.org');
+    }
+});
+
+test('a Telegram link, confirmation or unlink answered 2xx without its field is a failure that reloads the card', async () => {
+    for (const answer of [{}, {sent: false}, {sent: 'true'}]) {
+        const p = page({answers: [answer, TELEGRAM_FREE]});
+        p.el('telegramChatInput').value = '4242';
+        await p.context.sendTelegramCode();
+        await settle();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Telegram/Link'], ['GET', '/jf/TwoFactorAuth/Telegram']], what);
+        assert.equal(p.el('telegramError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('telegramSuccess').classList.contains('show'));
+        assert.equal(p.el('telegramConfirmRow').style.display, 'none', 'no code step without a sent code');
+    }
+    for (const answer of [{}, {linked: false}, {linked: 'true'}]) {
+        const p = page({answers: [answer, TELEGRAM_FREE]});
+        p.el('telegramCodeInput').value = '123456';
+        await p.context.confirmTelegramCode();
+        await settle();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Telegram/Confirm'], ['GET', '/jf/TwoFactorAuth/Telegram']], what);
+        assert.equal(p.el('telegramError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('telegramSuccess').classList.contains('show'));
+        assert.equal(p.el('telegramLinkRow').style.display, 'block');
+    }
+    for (const answer of [{}, {linked: true}]) {
+        const p = page({answers: [answer, TELEGRAM_LINKED]});
+        await p.context.unlinkTelegramClicked();
+        await settle();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Telegram/Unlink'], ['GET', '/jf/TwoFactorAuth/Telegram']], what);
+        assert.equal(p.el('telegramError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('telegramSuccess').classList.contains('show'));
+        assert.equal(p.el('telegramLinkedId').textContent, TELEGRAM_LINKED.chatIdMasked);
+    }
+});
+
+test('a phone send, confirmation or removal answered 2xx without its field is a failure that reloads the card', async () => {
+    for (const answer of [{}, {sent: false}, {status: 204, body: undefined}]) {
+        const p = page({answers: [answer, NO_PHONE]});
+        p.el('phoneInput').value = '+14155550123';
+        await p.context.sendPhoneCode();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Phone/Link'], ['GET', '/jf/TwoFactorAuth/Phone']], what);
+        assert.equal(p.el('phoneError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('phoneSuccess').classList.contains('show'));
+        assert.equal(p.el('phoneConfirmRow').style.display, 'none', 'no code step without a sent code');
+        assert.equal(p.el('btnSendPhoneCode').disabled, false, 'no wait without a sent code');
+    }
+    for (const answer of [{}, {verified: false}]) {
+        const p = page({answers: [answer, NO_PHONE]});
+        p.el('phoneCodeInput').value = '012345';
+        await p.context.confirmPhoneCode();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Phone/Confirm'], ['GET', '/jf/TwoFactorAuth/Phone']], what);
+        assert.equal(p.el('phoneError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('phoneSuccess').classList.contains('show'));
+        assert.equal(p.el('phoneMasked').textContent, tr('tfa.setup.phone.not_set'));
+        assert.equal(p.el('phoneCodeInput').value, '');
+    }
+    for (const answer of [{}, {removed: false}]) {
+        const p = page({answers: [answer, PHONE_SET]});
+        await p.context.removePhone();
+        const what = JSON.stringify(answer);
+        assert.deepEqual(p.requests.map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Phone/Remove'], ['GET', '/jf/TwoFactorAuth/Phone']], what);
+        assert.equal(p.el('phoneError').textContent, tr('tfa.setup.contact.unexpected'), what);
+        assert.ok(!p.el('phoneSuccess').classList.contains('show'));
+        assert.equal(p.el('phoneMasked').textContent, PHONE_SET.phoneMasked);
+    }
+});
+
+test('the phone card stays while it shows a result, even with nothing else left to show', async () => {
+    const removed = page({answers: [{removed: true}, {...NO_PHONE, smsEnabled: false}]});
+    await removed.context.removePhone();
+    assert.equal(removed.el('cardPhone').style.display, 'block');
+    assert.ok(removed.el('phoneSuccess').classList.contains('show'));
+    assert.equal(removed.el('phoneSuccess').textContent, tr('tfa.setup.phone.removed'));
+
+    const raced = page({answers: [CONFLICT, {...NO_PHONE, smsEnabled: false}]});
+    await raced.context.removePhone();
+    assert.equal(raced.el('cardPhone').style.display, 'block');
+    assert.ok(raced.el('phoneError').classList.contains('show'));
+
+    // The card is in view when its Remove button is used.
+    const unread = page({answers: [{removed: true}, {status: 500, body: {}}]});
+    unread.el('cardPhone').style.display = 'block';
+    await unread.context.removePhone();
+    assert.equal(unread.el('cardPhone').style.display, 'block', 'a failed reload keeps the result too');
+    assert.ok(unread.el('phoneSuccess').classList.contains('show'));
+
+    const quiet = page({answers: [{...NO_PHONE, smsEnabled: false}]});
+    await quiet.context.loadPhone();
+    assert.equal(quiet.el('cardPhone').style.display, 'none', 'with no result to show the card follows the server');
+});
+
+test('a linked Telegram chat stays visible with its unlink when the bot is gone; only linking a new one hides', async () => {
+    const orphan = page({answers: [{botConfigured: false, linked: true, chatIdMasked: '\u2022\u2022\u202242'}]});
+    await orphan.context.loadTelegram();
+    await settle();
+    assert.equal(orphan.el('cardTelegram').style.display, 'block');
+    assert.equal(orphan.el('telegramLinkedRow').style.display, 'block');
+    assert.equal(orphan.el('telegramLinkedId').textContent, '\u2022\u2022\u202242');
+    assert.equal(orphan.el('telegramLinkRow').style.display, 'none', 'linking a new chat needs the bot');
+
+    const none = page({answers: [{botConfigured: false, linked: false, chatIdMasked: ''}]});
+    await none.context.loadTelegram();
+    await settle();
+    assert.equal(none.el('cardTelegram').style.display, 'none');
+
+    const free = page({answers: [TELEGRAM_FREE]});
+    await free.context.loadTelegram();
+    await settle();
+    assert.equal(free.el('cardTelegram').style.display, 'block');
+    assert.equal(free.el('telegramLinkRow').style.display, 'block');
+    assert.equal(free.el('telegramLinkedRow').style.display, 'none');
+
+    const gone = page({answers: [{linked: false}, {botConfigured: false, linked: false, chatIdMasked: ''}]});
+    await gone.context.unlinkTelegramClicked();
+    await settle();
+    assert.equal(gone.el('cardTelegram').style.display, 'block', 'the unlink result stays in view');
+    assert.equal(gone.el('telegramSuccess').textContent, tr('tfa.setup.telegram.unlinked'));
+});
+
+test('the new phone fields carry translated labels and their results are announced', () => {
+    for (const id of ['phoneInput', 'phoneCodeInput']) {
+        const label = new RegExp(`<label for="${id}"[^>]*data-i18n-key="(tfa\\.setup\\.phone\\.[a-z_]+)"[^>]*>([^<]+)</label>`).exec(setup);
+        assert(label, `#${id} has a label`);
+        assert.equal(typeof french[label[1]], 'string', `${label[1]} is translated`);
+    }
+    assert.match(setup, /<input type="tel" id="phoneInput"[^>]*aria-describedby="phoneFormatHint"/);
+    assert.match(setup, /id="phoneFormatHint"[^>]*data-i18n-key="tfa\.setup\.phone\.format_hint"/);
+    assert.match(setup, /<div class="alert success" id="phoneSuccess" role="status"><\/div>/);
+    assert.match(setup, /<div class="alert error" id="phoneError" role="alert"><\/div>/);
+    assert.match(setup, /id="emailCurrent"[^>]*role="status"/);
+});
+
+test('the password prompt names its dialog and its field, and announces its error', async () => {
+    const p = page({answers: [PASSWORD_REQUIRED]});
+    const done = p.context.removePhone();
+    await settle();
+    const prompt = p.prompt();
+    const title = /<h3 id="([^"]+)"/.exec(prompt.html);
+    const label = /<label for="([^"]+)"/.exec(prompt.html);
+    const input = /<input type="password" data-act="password" autocomplete="current-password" id="([^"]+)"/.exec(prompt.html);
+    assert(title && label && input, prompt.html);
+    assert.equal(label[1], input[1], 'the label names the password field');
+    assert.equal(prompt.overlay.attributes.role, 'dialog');
+    assert.equal(prompt.overlay.attributes['aria-labelledby'], title[1]);
+    assert.match(prompt.html, /<div data-act="err" role="alert"/);
+    prompt.cancel();
+    await done;
+
+    const second = page({answers: [PASSWORD_REQUIRED, PASSWORD_REQUIRED]});
+    const first = second.context.removePhone();
+    await settle();
+    const one = second.prompt();
+    one.cancel();
+    await first;
+    const again = second.context.removePhone();
+    await settle();
+    const two = second.prompt();
+    assert.notEqual(/<h3 id="([^"]+)"/.exec(two.html)[1], /<h3 id="([^"]+)"/.exec(one.html)[1], 'each prompt has its own ids');
+    two.cancel();
+    await again;
+});
+
+test('each recovery contact control runs its own handler, bound on an element the markup declares', async () => {
+    const p = page({answers: [{message: 'Saved.'}, {status: 400, body: {}}, {linked: false}, TELEGRAM_FREE], confirmAnswers: [false]});
+    p.wire();
+    p.el('emailInput').value = 'me@example.org';
+    p.el('btnSaveEmail').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.at(-1), {url: '/jf/TwoFactorAuth/Email', method: 'POST', body: {email: 'me@example.org'}});
+    p.el('btnSendTelegram').fire('click');
+    await settle();
+    assert.equal(p.el('telegramError').textContent, tr('tfa.setup.telegram.need_id'));
+    p.el('telegramCodeInput').value = '123456';
+    p.el('btnConfirmTelegram').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.at(-1), {url: '/jf/TwoFactorAuth/Telegram/Confirm', method: 'POST', body: {code: '123456'}});
+    p.el('btnUnlinkTelegram').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.slice(-2).map(r => [r.method, r.url]), [['POST', '/jf/TwoFactorAuth/Telegram/Unlink'], ['GET', '/jf/TwoFactorAuth/Telegram']]);
+    p.el('btnSendPhoneCode').fire('click');
+    await settle();
+    assert.equal(p.el('phoneError').textContent, tr('tfa.setup.phone.bad_number'));
+    p.el('btnConfirmPhone').fire('click');
+    await settle();
+    assert.equal(p.el('phoneError').textContent, tr('tfa.setup.phone.code_format'));
+    p.el('phoneError').textContent = '';
+    p.el('phoneCodeInput').fire('keydown', {key: 'Enter'});
+    await settle();
+    assert.equal(p.el('phoneError').textContent, tr('tfa.setup.phone.code_format'), 'Enter in the code field confirms');
+    p.el('btnRemovePhone').fire('click');
+    await settle();
+    assert.equal(p.confirms.length, 1, 'removal asks first');
+    assert.equal(p.requests.length, 4);
+});
+
+test('a password and a one-time step-up token go out together in one retry', async () => {
+    const p = page({answers: [PASSWORD_AND_CODE, {sent: true, expiresInMinutes: 5, resendAfterSeconds: 60}], codeAnswer: {stepUpToken: 'one-time-token'}});
+    p.el('phoneInput').value = '+14155550123';
+    const done = p.context.sendPhoneCode();
+    await settle();
+    const prompt = p.prompt();
+    prompt.input.value = 'correct horse';
+    prompt.ok();
+    await done;
+    assert.deepEqual(p.requests, [
+        {url: '/jf/TwoFactorAuth/Phone/Link', method: 'POST', body: {Phone: '+14155550123'}},
+        {url: '/jf/TwoFactorAuth/Phone/Link', method: 'POST', body: {Phone: '+14155550123', CurrentPassword: 'correct horse', stepUpToken: 'one-time-token'}},
+    ]);
+    assert.equal(p.el('phoneConfirmRow').style.display, 'flex');
+    assert.equal(prompt.input.value, '');
 });

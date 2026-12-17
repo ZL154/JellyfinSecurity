@@ -56,6 +56,9 @@
         .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
         .row > * { flex: 0 1 auto; }
         .row > input { flex: 1 1 180px; }
+        /* [#374] A label for screen readers only: the field keeps its look. */
+        .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+            clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
         .alert { padding: 10px 14px; border-radius: 6px; font-size: 13px; margin-top: 10px; display: none; line-height: 1.5; }
         .alert.show { display: block; }
@@ -288,6 +291,8 @@
                     <input type="email" id="emailInput" data-i18n-placeholder="tfa.setup.email.placeholder" placeholder="you@example.com" />
                     <button class="btn-primary" id="btnSaveEmail" data-i18n-key="tfa.setup.email.btn_save">Save</button>
                 </div>
+                <!-- [#374] What the server holds after a save that did not land, apart from the draft above. -->
+                <p class="muted" id="emailCurrent" role="status" style="display:none;margin:8px 0 0;"></p>
                 <div class="alert success" id="emailSuccess"></div>
                 <div class="alert error" id="emailError"></div>
             </div>
@@ -338,17 +343,19 @@
                 <button class="btn-danger" id="btnRemovePhone" style="display:none;" data-i18n-key="tfa.setup.phone.btn_remove">Remove</button>
                 <div id="phoneLinkRow" style="display:none;margin-top:10px;">
                     <div class="row">
-                        <input type="tel" id="phoneInput" autocomplete="tel" inputmode="tel" maxlength="24" placeholder="+14155550123" />
+                        <label for="phoneInput" class="sr-only" data-i18n-key="tfa.setup.phone.input_label">Phone number to add</label>
+                        <input type="tel" id="phoneInput" autocomplete="tel" inputmode="tel" maxlength="24" placeholder="+14155550123" aria-describedby="phoneFormatHint" />
                         <button class="btn-primary" id="btnSendPhoneCode"><span data-i18n-key="tfa.setup.phone.btn_send">Send code</span><span id="phoneSendWait"></span></button>
                     </div>
-                    <p class="muted" style="margin:6px 0 0;font-size:12px;" data-i18n-key="tfa.setup.phone.format_hint">Use the international format: a plus sign, the country code and the number. Example: +14155550123</p>
+                    <p class="muted" id="phoneFormatHint" style="margin:6px 0 0;font-size:12px;" data-i18n-key="tfa.setup.phone.format_hint">Use the international format: a plus sign, the country code and the number. Example: +14155550123</p>
                     <div class="row" id="phoneConfirmRow" style="display:none;margin-top:10px;">
+                        <label for="phoneCodeInput" class="sr-only" data-i18n-key="tfa.setup.phone.code_label">Code from the text message</label>
                         <input type="text" id="phoneCodeInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" data-i18n-placeholder="tfa.setup.phone.code_placeholder" placeholder="6-digit code" />
                         <button class="btn-primary" id="btnConfirmPhone" data-i18n-key="tfa.setup.phone.btn_confirm">Confirm</button>
                     </div>
                 </div>
-                <div class="alert success" id="phoneSuccess"></div>
-                <div class="alert error" id="phoneError"></div>
+                <div class="alert success" id="phoneSuccess" role="status"></div>
+                <div class="alert error" id="phoneError" role="alert"></div>
             </div>
 
             <!-- =========== HARDENED SECURITY (round-5 fix D) =========== -->
@@ -945,23 +952,29 @@
         // 403 with passwordRequired). Resolves with { CurrentPassword } on
         // confirm, or null on cancel. The password goes into the retried
         // request only: never into storage, the page or the console.
+        var tfaPromptSeq = 0;
         function tfaPromptForPassword() {
             var title = _tr('tfa.setup.stepup.password_title', 'Confirm with your password');
             var message = _tr('tfa.setup.stepup.password_msg', 'Enter your current password to change how password recovery reaches you.');
             var confirmText = _tr('tfa.setup.stepup.ok', 'Continue');
             var cancelText = _tr('tfa.admin.common.cancel', 'Cancel');
+            // [#374] The dialog is named by its title and the field by the
+            // message above it, with ids of this prompt's own.
+            var seq = ++tfaPromptSeq;
+            var titleId = 'tfaPasswordTitle' + seq, inputId = 'tfaPasswordInput' + seq;
             return new Promise(function(resolve) {
                 var ov = document.createElement('div');
                 ov.setAttribute('role', 'dialog');
                 ov.setAttribute('aria-modal', 'true');
+                ov.setAttribute('aria-labelledby', titleId);
                 ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;z-index:9999;padding:20px;backdrop-filter:blur(4px);';
                 var card = document.createElement('div');
                 card.style.cssText = 'background:#1a1a1a;border:1px solid #333;border-radius:10px;padding:24px;max-width:440px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,0.6);';
                 card.innerHTML =
-                    '<h3 style="margin:0 0 12px;color:#fff;font-size:17px;font-weight:600;">' + escapeHtml(title) + '</h3>' +
-                    '<p style="margin:0 0 14px;color:#ccc;font-size:13px;line-height:1.5;">' + escapeHtml(message) + '</p>' +
-                    '<input type="password" data-act="password" autocomplete="current-password" style="width:100%;background:#000;color:#fff;border:1px solid #444;border-radius:6px;padding:10px 12px;font-size:15px;" />' +
-                    '<div data-act="err" style="display:none;color:#ef5350;font-size:12px;margin-top:8px;"></div>' +
+                    '<h3 id="' + titleId + '" style="margin:0 0 12px;color:#fff;font-size:17px;font-weight:600;">' + escapeHtml(title) + '</h3>' +
+                    '<label for="' + inputId + '" style="display:block;margin:0 0 14px;color:#ccc;font-size:13px;line-height:1.5;">' + escapeHtml(message) + '</label>' +
+                    '<input type="password" data-act="password" autocomplete="current-password" id="' + inputId + '" style="width:100%;background:#000;color:#fff;border:1px solid #444;border-radius:6px;padding:10px 12px;font-size:15px;" />' +
+                    '<div data-act="err" role="alert" style="display:none;color:#ef5350;font-size:12px;margin-top:8px;"></div>' +
                     '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;">' +
                         '<button data-act="cancel" style="background:transparent;color:#888;border:1px solid #333;padding:9px 16px;border-radius:6px;font-size:13px;cursor:pointer;">' + escapeHtml(cancelText) + '</button>' +
                         '<button data-act="ok" style="background:#00a4dc;color:#fff;border:none;padding:9px 18px;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;">' + escapeHtml(confirmText) + '</button>' +
@@ -1871,50 +1884,68 @@
         async function saveEmail() {
             var ok = document.getElementById('emailSuccess'), err = document.getElementById('emailError');
             ok.classList.remove('show'); err.classList.remove('show');
+            document.getElementById('emailCurrent').style.display = 'none';
             var email = document.getElementById('emailInput').value.trim();
             try {
-                await mutateWithStepUp('POST', 'TwoFactorAuth/Email', { email: email }, {
+                var r = await mutateWithStepUp('POST', 'TwoFactorAuth/Email', { email: email }, {
                     message: _tr('tfa.setup.stepup.msg', 'Enter your current TOTP or recovery code to make this change.')
                 });
+                if (!r || typeof r.message !== 'string' || !r.message) throw unexpectedAnswer();
                 ok.textContent = email ? _tr('tfa.setup.email.saved', 'Email saved.') : _tr('tfa.setup.email.cleared', 'Email cleared.');
                 ok.classList.add('show');
                 // The step-up prompt offers "Send code by email" from this flag.
                 window.__tfa_userHasEmail = !!email && ((window._tfaPublicConfig || {}).emailOtpEnabled !== false);
             } catch (e) {
                 if (e && e.cancelled) return;
-                // [#374] A save that raced another change of the settings
-                // keeps the typed address, so trying again is one click.
-                err.textContent = proofFailureText(e) || conflictText(e)
+                // [#374] A save that raced another change of the settings, or
+                // whose answer proves nothing, keeps the typed address and
+                // shows the saved one beside it, so the user reviews both
+                // before trying again.
+                err.textContent = proofFailureText(e) || conflictText(e) || unexpectedText(e)
                     || _tr('tfa.error.unknown', 'Something went wrong. Check the server log.');
                 err.classList.add('show');
+                if (e && (e.status === 409 || e.unexpected)) await showSavedEmail();
             }
+        }
+
+        // [#374] The address the server holds now, as text apart from the
+        // draft in the field.
+        async function showSavedEmail() {
+            var line = document.getElementById('emailCurrent');
+            try {
+                var r = await api('GET', 'TwoFactorAuth/Email');
+                if (!r || typeof r.email !== 'string') throw unexpectedAnswer();
+                line.textContent = r.email
+                    ? _tr('tfa.setup.contact.email_current', 'Saved address: {email}').split('{email}').join(r.email)
+                    : _tr('tfa.setup.contact.email_current_none', 'No address is saved.');
+            } catch (e) {
+                line.textContent = _tr('tfa.setup.contact.email_read_failed', 'The saved address could not be read. Reload the page before trying again.');
+            }
+            line.style.display = 'block';
         }
 
         document.getElementById('btnSaveEmail').addEventListener('click', saveEmail);
 
         // ============ TELEGRAM HANDLER (#285) ============
         function loadTelegram() {
-            api('GET', 'TwoFactorAuth/Telegram').then(function(r) {
-                var card = document.getElementById('cardTelegram');
-                // Only show the card when the admin has configured a bot.
-                card.style.display = (r && r.botConfigured) ? 'block' : 'none';
-                var linkedRow = document.getElementById('telegramLinkedRow');
-                var linkRow = document.getElementById('telegramLinkRow');
-                if (r && r.linked) {
-                    linkedRow.style.display = 'block';
-                    linkRow.style.display = 'none';
-                    document.getElementById('telegramLinkedId').textContent = r.chatIdMasked || '';
-                } else {
-                    linkedRow.style.display = 'none';
-                    linkRow.style.display = 'block';
-                }
+            return api('GET', 'TwoFactorAuth/Telegram').then(function(r) {
+                var linked = !!(r && r.linked);
+                var bot = !!(r && r.botConfigured);
+                // Linking a new chat needs the bot the admin configured.
+                // [#374] A linked chat stays in view with its unlink after the
+                // bot is gone, since it still counts for password recovery,
+                // and the card stays while it shows a result.
+                document.getElementById('cardTelegram').style.display = (bot || linked || showsResult('telegram')) ? 'block' : 'none';
+                document.getElementById('telegramLinkedRow').style.display = linked ? 'block' : 'none';
+                document.getElementById('telegramLinkRow').style.display = (bot && !linked) ? 'block' : 'none';
+                if (linked) document.getElementById('telegramLinkedId').textContent = r.chatIdMasked || '';
                 document.getElementById('telegramConfirmRow').style.display = 'none';
             }).catch(function() {
-                document.getElementById('cardTelegram').style.display = 'none';
+                if (!showsResult('telegram')) document.getElementById('cardTelegram').style.display = 'none';
             });
         }
 
-        document.getElementById('btnSendTelegram').addEventListener('click', async function() {
+        async function sendTelegramCode() {
             var ok = document.getElementById('telegramSuccess'), err = document.getElementById('telegramError');
             ok.classList.remove('show'); err.classList.remove('show');
             var chatId = document.getElementById('telegramChatInput').value.trim();
@@ -1925,39 +1956,51 @@
             }
             // Linking a chat is a factor change; Confirm below needs no second prompt.
             try {
-                await mutateWithStepUp('POST', 'TwoFactorAuth/Telegram/Link', { chatId: chatId }, {
+                var r = await mutateWithStepUp('POST', 'TwoFactorAuth/Telegram/Link', { chatId: chatId }, {
                     message: _tr('tfa.setup.stepup.msg', 'Enter your current TOTP or recovery code to make this change.')
                 });
+                if (!r || r.sent !== true) throw unexpectedAnswer();
                 document.getElementById('telegramConfirmRow').style.display = 'flex';
                 ok.textContent = _tr('tfa.setup.telegram.code_sent', 'Code sent to that chat. Enter it below to finish.');
                 ok.classList.add('show');
             } catch (e) {
                 if (e && e.cancelled) return;
-                err.textContent = proofFailureText(e) || (e && e.message) || _tr('tfa.setup.telegram.send_failed', 'Could not send the code. Check the chat ID.');
+                err.textContent = proofFailureText(e) || unexpectedText(e) || (e && e.message) || _tr('tfa.setup.telegram.send_failed', 'Could not send the code. Check the chat ID.');
                 err.classList.add('show');
+                // [#374] Nothing proves a code went out: show what is saved.
+                if (e && e.unexpected) await loadTelegram();
             }
-        });
+        }
+
+        document.getElementById('btnSendTelegram').addEventListener('click', sendTelegramCode);
 
         function confirmTelegramCode() {
             var ok = document.getElementById('telegramSuccess'), err = document.getElementById('telegramError');
             ok.classList.remove('show'); err.classList.remove('show');
             var code = document.getElementById('telegramCodeInput').value.trim();
-            return api('POST', 'TwoFactorAuth/Telegram/Confirm', { code: code }).then(function() {
+            return api('POST', 'TwoFactorAuth/Telegram/Confirm', { code: code }).then(function(r) {
+                if (!r || r.linked !== true) throw unexpectedAnswer();
                 document.getElementById('telegramChatInput').value = '';
                 document.getElementById('telegramCodeInput').value = '';
                 ok.textContent = _tr('tfa.setup.telegram.linked_ok', 'Telegram linked. Sign-in codes will also be sent here.');
                 ok.classList.add('show');
-                loadTelegram();
+                return loadTelegram();
             }).catch(function(e) {
                 if (restartRequired(e)) {
                     // The code step closes: the card is back at its start.
                     document.getElementById('telegramCodeInput').value = '';
                     document.getElementById('telegramConfirmRow').style.display = 'none';
                     err.textContent = restartRequiredText();
+                } else if (e && e.unexpected) {
+                    // [#374] The code may be spent, so it goes.
+                    document.getElementById('telegramCodeInput').value = '';
+                    err.textContent = unexpectedText(e);
                 } else {
                     err.textContent = (e && e.message) || _tr('tfa.setup.telegram.bad_code', 'That code is wrong or expired. Start again.');
                 }
                 err.classList.add('show');
+                // [#374] The answer proves nothing: show what is saved.
+                if (e && e.unexpected) return loadTelegram();
             });
         }
 
@@ -1976,17 +2019,19 @@
             var ok = document.getElementById('telegramSuccess'), err = document.getElementById('telegramError');
             ok.classList.remove('show'); err.classList.remove('show');
             try {
-                await unlinkTelegram();
+                var r = await unlinkTelegram();
+                if (!r || r.linked !== false) throw unexpectedAnswer();
                 ok.textContent = _tr('tfa.setup.telegram.unlinked', 'Telegram unlinked.');
                 ok.classList.add('show');
-                loadTelegram();
+                await loadTelegram();
             } catch (e) {
                 if (e && e.cancelled) return;
-                err.textContent = proofFailureText(e) || conflictText(e)
+                err.textContent = proofFailureText(e) || conflictText(e) || unexpectedText(e)
                     || _tr('tfa.error.unknown', 'Something went wrong. Check the server log.');
                 err.classList.add('show');
-                // [#374] The settings changed under this page: show them.
-                if (e && e.status === 409) loadTelegram();
+                // [#374] The settings changed under this page, or the answer
+                // proves nothing: show what is saved.
+                if (e && (e.status === 409 || e.unexpected)) await loadTelegram();
             }
         }
 
@@ -2069,6 +2114,31 @@
             return (e && e.status === 409) ? _tr('tfa.setup.contact.save_conflict', 'Your settings changed while saving. Try again.') : '';
         }
 
+        // [#374] A contact change counts only when the answer says so: a 2xx
+        // without the field the server sends (a proxy's sign-in page, say)
+        // proves nothing. The caller shows unexpectedText() and reads the
+        // contact again.
+        function unexpectedAnswer() {
+            var e = new Error('unexpected answer');
+            e.unexpected = true;
+            return e;
+        }
+
+        function unexpectedText(e) {
+            return (e && e.unexpected)
+                ? _tr('tfa.setup.contact.unexpected', 'The answer from the server could not be read. Check what is saved before trying again.')
+                : '';
+        }
+
+        // [#374] Whether a contact card shows a result. It stays in view
+        // while it does, even when nothing else in it applies any more:
+        // removing the last number with SMS off would otherwise hide the
+        // confirmation along with the card.
+        function showsResult(prefix) {
+            return document.getElementById(prefix + 'Success').classList.contains('show')
+                || document.getElementById(prefix + 'Error').classList.contains('show');
+        }
+
         function loadPhone() {
             return api('GET', 'TwoFactorAuth/Phone').then(function(r) {
                 phoneState = {
@@ -2078,7 +2148,7 @@
                 };
                 renderPhone();
             }).catch(function() {
-                document.getElementById('cardPhone').style.display = 'none';
+                if (!showsResult('phone')) document.getElementById('cardPhone').style.display = 'none';
             });
         }
 
@@ -2087,7 +2157,7 @@
         function renderPhone() {
             var canAdd = phoneState.smsEnabled && (window._tfaPublicConfig || {}).passwordRecoveryEnabled === true;
             var has = phoneState.verified;
-            document.getElementById('cardPhone').style.display = (canAdd || has) ? 'block' : 'none';
+            document.getElementById('cardPhone').style.display = (canAdd || has || showsResult('phone')) ? 'block' : 'none';
             document.getElementById('phoneMasked').textContent = has ? phoneState.masked : _tr('tfa.setup.phone.not_set', 'not set');
             document.getElementById('btnRemovePhone').style.display = has ? 'inline-block' : 'none';
             document.getElementById('phoneLinkRow').style.display = canAdd ? 'block' : 'none';
@@ -2146,18 +2216,21 @@
                 var r = await mutateWithStepUp('POST', 'TwoFactorAuth/Phone/Link', { Phone: phone }, {
                     message: _tr('tfa.setup.stepup.msg', 'Enter your current TOTP or recovery code to make this change.')
                 });
-                var minutes = Number(r && r.expiresInMinutes);
+                if (!r || r.sent !== true) throw unexpectedAnswer();
+                var minutes = Number(r.expiresInMinutes);
                 document.getElementById('phoneConfirmRow').style.display = 'flex';
                 ok.textContent = _tr('tfa.setup.phone.code_sent', 'We sent a 6-digit code to that number. Enter it below to finish.')
                     + (minutes > 0 ? ' ' + _tr('tfa.setup.phone.code_expires', 'It expires in {minutes} min.').replace('{minutes}', String(minutes)) : '');
                 ok.classList.add('show');
-                holdPhoneSend(r && r.resendAfterSeconds);
+                holdPhoneSend(r.resendAfterSeconds);
             } catch (e) {
                 if (e && e.cancelled) return;
                 // A delivery limit says how long the button has to wait.
                 if (e && e.status === 429 && e.body && !e.body.stepUpRequired) holdPhoneSend(e.body.retryAfterSeconds);
-                err.textContent = phoneSendErrorText(e);
+                err.textContent = unexpectedText(e) || phoneSendErrorText(e);
                 err.classList.add('show');
+                // [#374] Nothing proves a code went out: show what is saved.
+                if (e && e.unexpected) await loadPhone();
             } finally {
                 phoneSending = false;
                 refreshPhoneSend();
@@ -2177,7 +2250,8 @@
             var btn = document.getElementById('btnConfirmPhone');
             btn.disabled = true;
             try {
-                await api('POST', 'TwoFactorAuth/Phone/Confirm', { Code: code });
+                var r = await api('POST', 'TwoFactorAuth/Phone/Confirm', { Code: code });
+                if (!r || r.verified !== true) throw unexpectedAnswer();
                 document.getElementById('phoneInput').value = '';
                 codeInput.value = '';
                 ok.textContent = _tr('tfa.setup.phone.saved', 'Phone saved. Password recovery can now send a code to it.');
@@ -2189,12 +2263,19 @@
                     codeInput.value = '';
                     renderPhone();
                     err.textContent = restartRequiredText();
+                } else if (e && e.unexpected) {
+                    // [#374] The code may be spent, so it goes; the number
+                    // stays for a new send.
+                    codeInput.value = '';
+                    err.textContent = unexpectedText(e);
                 } else {
                     err.textContent = (e && e.status === 400)
                         ? _tr('tfa.setup.phone.bad_code', 'That code is wrong or has expired. Check it, or send a new code.')
                         : _tr('tfa.error.unknown', 'Something went wrong. Check the server log.');
                 }
                 err.classList.add('show');
+                // [#374] The answer proves nothing: show what is saved.
+                if (e && e.unexpected) await loadPhone();
             } finally {
                 btn.disabled = false;
             }
@@ -2210,19 +2291,21 @@
             });
             if (!sure) return;
             try {
-                await mutateWithStepUp('POST', 'TwoFactorAuth/Phone/Remove', {}, {
+                var r = await mutateWithStepUp('POST', 'TwoFactorAuth/Phone/Remove', {}, {
                     message: _tr('tfa.setup.stepup.msg', 'Enter your current TOTP or recovery code to make this change.')
                 });
+                if (!r || r.removed !== true) throw unexpectedAnswer();
                 ok.textContent = _tr('tfa.setup.phone.removed', 'Phone removed.');
                 ok.classList.add('show');
                 await loadPhone();
             } catch (e) {
                 if (e && e.cancelled) return;
-                err.textContent = proofFailureText(e) || conflictText(e)
+                err.textContent = proofFailureText(e) || conflictText(e) || unexpectedText(e)
                     || _tr('tfa.error.unknown', 'Something went wrong. Check the server log.');
                 err.classList.add('show');
-                // [#374] The settings changed under this page: show them.
-                if (e && e.status === 409) await loadPhone();
+                // [#374] The settings changed under this page, or the answer
+                // proves nothing: show what is saved.
+                if (e && (e.status === 409 || e.unexpected)) await loadPhone();
             }
         }
 
