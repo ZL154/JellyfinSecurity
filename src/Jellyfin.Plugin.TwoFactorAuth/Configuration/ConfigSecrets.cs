@@ -83,6 +83,7 @@ internal static class ConfigSecrets
     /// </summary>
     public static void KeepSaved(PluginConfiguration incoming, PluginConfiguration stored)
     {
+        ValidateSmsHeaders(incoming, stored);
         foreach (var (_, get, set) in Fields)
         {
             if (string.Equals(get(incoming), SavedMarker, StringComparison.Ordinal))
@@ -105,6 +106,26 @@ internal static class ConfigSecrets
         incoming.SmsGatewayHeaders = RestoreHeaders(incoming.SmsGatewayHeaders, stored.SmsGatewayHeaders);
         incoming.WebhookHeaders = RestoreHeaders(incoming.WebhookHeaders, stored.WebhookHeaders);
     }
+
+    private static void ValidateSmsHeaders(PluginConfiguration incoming, PluginConfiguration stored)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in incoming.SmsGatewayHeaders ?? Array.Empty<string>())
+        {
+            var valid = TrySplitHeader(line, out var name, out var value);
+            if (name.Length > 0 && !names.Add(name))
+                throw new SmsSettingsException("SMS gateway header names must be unique.");
+            if (valid && value == SavedMarker && !SameOrigin(incoming.SmsGatewayUrl, stored.SmsGatewayUrl))
+                throw new SmsSettingsException("The SMS gateway address changed. Enter the header values again.");
+        }
+    }
+
+    private static bool SameOrigin(string incoming, string stored)
+        => string.Equals(incoming, stored, StringComparison.Ordinal)
+            || (Uri.TryCreate(incoming, UriKind.Absolute, out var next)
+                && Uri.TryCreate(stored, UriKind.Absolute, out var previous)
+                && next.Scheme == previous.Scheme && next.Port == previous.Port
+                && string.Equals(next.IdnHost, previous.IdnHost, StringComparison.OrdinalIgnoreCase));
 
     // Name and value split the way NotificationService.ParseCustomHeaders
     // reads them, so every line it would send has its value hidden. A line it
@@ -159,3 +180,5 @@ internal static class ConfigSecrets
         return result.ToArray();
     }
 }
+
+internal sealed class SmsSettingsException(string message) : InvalidOperationException(message);
