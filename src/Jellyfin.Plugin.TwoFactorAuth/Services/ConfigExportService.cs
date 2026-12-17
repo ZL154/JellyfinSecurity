@@ -390,22 +390,27 @@ public class ConfigExportService
 
         lock (Plugin.MailboxLock)
         {
-            var plugin = Plugin.Instance;
-            if (!ReferenceEquals(live, _configAccessor()) || (plugin is not null && !ReferenceEquals(live, plugin.Configuration)))
+            // The passkey and provider checks above used this instance.
+            if (!ReferenceEquals(live, _configAccessor()))
             {
                 return (new ImportResult(false, "Configuration changed during import. Try again."), retired.Count);
             }
 
             Plugin.ReconcileMailboxVersions(live, clone);
-            // Persist before touching any live setting. Keep existing references
-            // valid and copy the process-local revisions excluded from the export.
-            plugin?.SaveConfiguration(clone);
+            // Apply in place so existing references see the imported settings.
             foreach (var prop in typeof(PluginConfiguration).GetProperties(
                 System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
             {
                 if (prop.CanWrite) prop.SetValue(live, prop.GetValue(clone));
             }
             live.EmptyMailboxVersions = clone.EmptyMailboxVersions;
+
+            // An isolated configuration accessor does not own the host's settings.
+            var plugin = Plugin.Instance;
+            if (plugin is not null && ReferenceEquals(live, plugin.Configuration))
+            {
+                plugin.SaveConfiguration();
+            }
         }
 
         _logger.LogInformation("Plugin configuration applied from import");

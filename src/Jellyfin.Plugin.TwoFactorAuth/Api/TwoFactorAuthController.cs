@@ -2591,7 +2591,12 @@ public class TwoFactorAuthController : ControllerBase
         lock (Plugin.MailboxLock)
         {
             previous = plugin.Configuration.MailboxSnapshot(key);
-            if (Configuration.UserEmailEntry.SameMailbox(email, previous.Email)) return Ok(new { message = "Saved." });
+            if (Configuration.UserEmailEntry.SameMailbox(email, previous.Email))
+            {
+                // A failed admin write may have published this address only in memory.
+                plugin.SaveConfiguration();
+                return Ok(new { message = "Saved." });
+            }
         }
 
         var (stepUp, passwordVerified) = await EnforceSelfServiceStepUpAsync(userId, req).ConfigureAwait(false);
@@ -2609,8 +2614,7 @@ public class TwoFactorAuthController : ControllerBase
                 return ContactConflict();
             }
 
-            // SetUserEmail replaces the list. Restore both snapshots on failure
-            // so a retry cannot mistake an unpersisted change for a no-op.
+            // SetUserEmail replaces the list. Restore both snapshots if this write fails.
             var addresses = config.UserEmails;
             var emptyVersions = config.EmptyMailboxVersions;
             config.SetUserEmail(key, string.IsNullOrEmpty(email) ? null : email);
