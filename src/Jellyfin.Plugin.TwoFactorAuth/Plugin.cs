@@ -49,9 +49,16 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     public static Plugin? Instance { get; private set; }
 
+    // Serialize mailbox writes with configuration replacement. Never wait
+    // for user-store operations or password verification under this lock.
+    internal static object MailboxLock { get; } = new();
+
     /// <summary>[#351] Where automatic GeoIP updates keep the downloaded
     /// databases: the "geoip" folder inside the plugin's data folder.</summary>
     public string GeoIpDownloadDirectory => GeoIpDownloadService.DirectoryFor(ApplicationPaths);
+
+    internal IAuthenticationProvider? FindPasswordProvider(User user)
+        => CodeAfterPasswordMiddleware.FindPasswordProvider(_appHost, user);
 
     /// <summary>Checks whether the blank-password gate and the current provider
     /// assignment rule out ordinary password sign-in for this resolved account.</summary>
@@ -126,7 +133,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// </summary>
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
     {
-        var before = Configuration;
+        PluginConfiguration before;
         if (configuration is PluginConfiguration incoming)
         {
             // [#345] Inspect the exact object Jellyfin materialized, before secrets
@@ -137,19 +144,26 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                     .EnsureCanApplyAsync(Configuration, incoming).GetAwaiter().GetResult();
             }
             ConfigSecrets.KeepSaved(incoming, Configuration);
-            // A routine settings save recreates the list. Preserve the link
-            // version only for an unchanged destination on the same account.
-            var previous = before.UserEmails.ToLookup(entry => entry.UserId, StringComparer.OrdinalIgnoreCase);
-            foreach (var mailbox in incoming.UserEmails)
-            {
-                var existing = previous[mailbox.UserId].FirstOrDefault();
-                if (existing != null && string.Equals(existing.Email, mailbox.Email, StringComparison.OrdinalIgnoreCase))
-                    mailbox.Version = existing.Version;
-            }
             RetireLinksOfChangedProviders(incoming);
         }
 
-        base.UpdateConfiguration(configuration);
+        lock (MailboxLock)
+        {
+            before = Configuration;
+            if (configuration is PluginConfiguration replacement)
+            {
+                // Only the same account and mailbox retain outstanding reset links.
+                var previous = before.UserEmails.ToLookup(entry => entry.UserId, StringComparer.OrdinalIgnoreCase);
+                foreach (var mailbox in replacement.UserEmails)
+                {
+                    var existing = previous[mailbox.UserId].FirstOrDefault();
+                    mailbox.Version = existing != null && UserEmailEntry.SameMailbox(existing.Email, mailbox.Email)
+                        ? existing.Version : Guid.NewGuid();
+                }
+            }
+
+            base.UpdateConfiguration(configuration);
+        }
 
         // [#351] Turning automatic GeoIP updates on, or a detector on while
         // they are on, downloads what is missing now instead of at the next

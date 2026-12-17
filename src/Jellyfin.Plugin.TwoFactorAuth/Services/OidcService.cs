@@ -1052,17 +1052,7 @@ public class OidcService : IDisposable
     internal static bool IsSelectedEmailVerified(string? selectedEmail, string? standardEmail, bool emailVerifiedFlag)
         => emailVerifiedFlag
             && !string.IsNullOrWhiteSpace(selectedEmail)
-            && SameMailbox(selectedEmail.Trim(), standardEmail?.Trim());
-
-    private static bool SameMailbox(string a, string? b)
-    {
-        if (b is null) return false;
-        var ia = a.LastIndexOf('@');
-        var ib = b.LastIndexOf('@');
-        if (ia <= 0 || ib <= 0) return string.Equals(a, b, StringComparison.Ordinal);
-        return string.Equals(a[..ia], b[..ib], StringComparison.Ordinal)
-            && string.Equals(a[(ia + 1)..], b[(ib + 1)..], StringComparison.OrdinalIgnoreCase);
-    }
+            && UserEmailEntry.SameMailbox(selectedEmail.Trim(), standardEmail?.Trim());
 
     /// <summary>The address to use once verification is known: the verified
     /// standard claim exactly as the issuer attested it, otherwise the selected
@@ -1312,13 +1302,16 @@ public class OidcService : IDisposable
                     _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User} — a plugin email is already set (never overwrites a manual address)", matchedUser.Username);
                     break;
                 case EmailAutoFill.Fill:
-                    if (!TryFillEmail(checkedCfg, Plugin.Instance?.Configuration, emailUserKey, claims.Email))
+                    lock (Plugin.MailboxLock)
                     {
-                        _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User}: the configuration changed during sign-in", matchedUser.Username);
-                        break;
-                    }
+                        if (!TryFillEmail(checkedCfg, Plugin.Instance?.Configuration, emailUserKey, claims.Email))
+                        {
+                            _logger.LogDebug("[2FA] OIDC email auto-fill skipped for {User}: the configuration changed during sign-in", matchedUser.Username);
+                            break;
+                        }
 
-                    Plugin.Instance!.SaveConfiguration();
+                        Plugin.Instance!.SaveConfiguration();
+                    }
                     _logger.LogInformation("[2FA] OIDC filled email for {User} from IdP claim '{Claim}'", matchedUser.Username, provider.EmailClaim);
                     break;
             }

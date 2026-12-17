@@ -48,9 +48,17 @@ public class SelfServiceStepUpGate
 
     /// <summary>Returns null when allowed, or a 403/429 result to short-circuit.</summary>
     public async Task<ActionResult?> EnforceAsync(Guid userId, string? code, string? stepUpToken = null, bool requireProof = false)
+        => (await EnforceWithProofAsync(userId, code, stepUpToken, requireProof, null).ConfigureAwait(false)).Error;
+
+    // Distinguish a verified change from an exemption. A pending enrollment
+    // must retain the decision made here even if policy changes during delivery.
+    internal async Task<(ActionResult? Error, bool Proven)> EnforceWithProofAsync(
+        Guid userId, string? code, string? stepUpToken, bool requireProof, Func<Task<ActionResult?>>? contactPassword)
     {
         var config = Plugin.Instance?.Configuration;
-        if (config is null && !requireProof) return null;
+        var protectContact = contactPassword is not null && config?.PasswordRecoverySecondChannel != PasswordRecoverySecondChannel.Off;
+        requireProof |= protectContact;
+        if (config is null && !requireProof) return (null, false);
         config ??= new PluginConfiguration();
 
         var userData = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
@@ -62,7 +70,7 @@ public class SelfServiceStepUpGate
         // (SSO/OIDC links and email OTP included) lives in
         // SelfServiceFactors.HasAny [#248], which app password creation
         // shares.
-        if (!requireProof && !SelfServiceFactors.HasAny(userData, config)) return null;
+        if (!requireProof && !SelfServiceFactors.HasAny(userData, config)) return (null, false);
 
         var modeRequiresStepUp = config.SelfServiceStepUpMode switch
         {
@@ -71,14 +79,22 @@ public class SelfServiceStepUpGate
             SelfServiceStepUpMode.Forced => true,
             _ => true,
         };
-        if (!requireProof && !modeRequiresStepUp) return null;
+        if (!requireProof && !modeRequiresStepUp) return (null, false);
 
         // [v2.5.6] (round-5c): single-use step-up token path. The UI calls
         // /StepUp/UserCodeVerify or /StepUp/UserPasskeyVerify to exchange a
         // fresh factor proof for a 60-second token, then submits the token
         // here. Lets the prompt offer "TOTP / recovery code / passkey" as
         // alternative verification methods.
-        if (_challengeStore.ConsumeUserStepUpToken(stepUpToken, userId)) return null;
+        // Exchanging the last recovery code already marked it used.
+        // Consume its token before consulting the remaining inventory.
+        if (_challengeStore.ConsumeUserStepUpToken(stepUpToken, userId)) return (null, true);
+
+        if (protectContact && !SelfServiceFactors.HasAny(userData, config, recoveryContact: true))
+        {
+            var error = await contactPassword!().ConfigureAwait(false);
+            return (error, error is null);
+        }
 
         // [v2.5.6] (round-5d): also accept an email step-up code submitted
         // directly in `code` after the UI clicked "Send code by email".
@@ -95,14 +111,14 @@ public class SelfServiceStepUpGate
             var ssRl = _rateLimiter.CheckAndRecord("stepup_self:" + userId.ToString("N"), 15, TimeSpan.FromMinutes(15));
             if (!ssRl.allowed)
             {
-                return new ObjectResult(new
+                return (new ObjectResult(new
                 {
                     message = $"Too many verification attempts. Try again in {ssRl.retryAfterSeconds} seconds.",
                     stepUpRequired = true,
                 })
                 {
                     StatusCode = StatusCodes.Status429TooManyRequests,
-                };
+                }, false);
             }
         }
 
@@ -116,7 +132,7 @@ public class SelfServiceStepUpGate
             {
                 await _store.RecordFailedAttemptAsync(userId).ConfigureAwait(false);
             }
-            return new ObjectResult(new
+            return (new ObjectResult(new
             {
                 message = "A current authenticator or recovery code is required to modify two-factor settings.",
                 stepUpRequired = true,
@@ -124,7 +140,7 @@ public class SelfServiceStepUpGate
             })
             {
                 StatusCode = StatusCodes.Status403Forbidden,
-            };
+            }, false);
         }
 
         // Success — clear the step-up attempt counter for this user.
@@ -153,6 +169,6 @@ public class SelfServiceStepUpGate
             }
         }).ConfigureAwait(false);
 
-        return null;
+        return (null, true);
     }
 }

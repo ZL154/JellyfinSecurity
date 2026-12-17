@@ -212,22 +212,38 @@ public class TwoFactorAuthController : ControllerBase
     /// The rules live in <see cref="SelfServiceStepUpGate"/> so the OIDC
     /// account-link flow on SecurityController enforces the same ones.
     /// Returns null when allowed, or a 403/429 ActionResult to short-circuit.</summary>
-    private async Task<ActionResult?> EnforceSelfServiceStepUpAsync(Guid userId, string? code, string? stepUpToken = null,
-        bool requireProof = false, bool recoveryContact = false, string? currentPassword = null)
-    {
-        if (recoveryContact && Plugin.Instance?.Configuration is { PasswordRecoverySecondChannel: not Configuration.PasswordRecoverySecondChannel.Off } config)
-        {
-            var data = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
-            if (!SelfServiceFactors.HasAny(data, config))
-                return await RequireContactPasswordAsync(userId, currentPassword).ConfigureAwait(false);
-            requireProof = true;
-        }
+    private Task<ActionResult?> EnforceSelfServiceStepUpAsync(Guid userId, string? code, string? stepUpToken = null,
+        bool requireProof = false)
+        => _selfServiceStepUp.EnforceAsync(userId, code, stepUpToken, requireProof);
 
-        return await _selfServiceStepUp.EnforceAsync(userId, code, stepUpToken, requireProof).ConfigureAwait(false);
-    }
+    private Task<(ActionResult? Error, bool Proven)> EnforceSelfServiceStepUpAsync(
+        Guid userId, RecoveryContactRequest contact, bool requireProof = false)
+        => _selfServiceStepUp.EnforceWithProofAsync(userId, contact.Code, contact.StepUpToken, requireProof,
+            () => RequireContactPasswordAsync(userId, contact.CurrentPassword));
+
+    private ActionResult PasswordUnavailable() => StatusCode(StatusCodes.Status403Forbidden, new
+    {
+        message = "Add a sign-in factor or ask your administrator to change recovery contacts.",
+        stepUpRequired = true,
+        passwordUnavailable = true,
+    });
 
     private async Task<ActionResult?> RequireContactPasswordAsync(Guid userId, string? currentPassword)
     {
+        var user = _userManager.GetUserById(userId);
+        if (user is null || user.Id != userId || string.IsNullOrEmpty(user.Password)) return PasswordUnavailable();
+
+        MediaBrowser.Controller.Authentication.IAuthenticationProvider? provider;
+        try
+        {
+            provider = Plugin.Instance?.FindPasswordProvider(user);
+        }
+        catch (Exception)
+        {
+            return PasswordUnavailable();
+        }
+
+        if (provider is null) return PasswordUnavailable();
         if (!string.IsNullOrEmpty(currentPassword))
         {
             var limit = _rateLimiter.CheckAndRecord("contact_proof:" + userId.ToString("N"), 5, TimeSpan.FromMinutes(15));
@@ -242,9 +258,18 @@ public class TwoFactorAuthController : ControllerBase
                 });
             }
 
-            if (await TwoFactorAuthProvider.CheckContactPasswordAsync(
-                _userManager, userId, currentPassword, BypassEvaluator.ResolveClientIp(HttpContext)).ConfigureAwait(false))
-                return null;
+            // Check only the account password. Running a Jellyfin login would
+            // also accept other credentials and update invalid-login counters.
+            try
+            {
+                if (currentPassword.Length <= 1024
+                    && await CodeAfterPasswordMiddleware.PasswordMatchesAsync(provider, user, currentPassword).ConfigureAwait(false))
+                    return null;
+            }
+            catch (Exception)
+            {
+                return PasswordUnavailable();
+            }
         }
 
         return StatusCode(StatusCodes.Status403Forbidden, new
@@ -2533,40 +2558,45 @@ public class TwoFactorAuthController : ControllerBase
             return BadRequest(new { message = "Invalid email address." });
         }
 
-        var config = Plugin.Instance?.Configuration;
-        if (config is null) return StatusCode(500, new { message = "Plugin not initialized." });
+        var plugin = Plugin.Instance;
+        if (plugin is null) return StatusCode(500, new { message = "Plugin not initialized." });
 
-        // [#271] Only a genuinely new address earns a welcome email, so saving
-        // the same address (or clearing it) stays silent and no one is mailed
-        // twice. Compared before the write.
-        var previousEmail = config.GetUserEmail(userId.ToString("N")) ?? string.Empty;
-        var isNewAddress = !string.IsNullOrEmpty(email)
-            && !string.Equals(email, previousEmail, StringComparison.OrdinalIgnoreCase);
+        var key = userId.ToString("N");
+        var config = plugin.Configuration;
+        var previous = config.FindUserEmail(key);
+        var previousEmail = previous?.Email ?? string.Empty;
+        var previousVersion = previous?.Version;
+        if (Configuration.UserEmailEntry.SameMailbox(email, previousEmail)) return Ok(new { message = "Saved." });
 
-        // The address receives the sign-in and step-up codes, so changing or
-        // clearing it is a factor change, confirmed like adding a passkey.
-        // Saving the same address again changes nothing and needs no proof.
-        if (!string.Equals(email, previousEmail, StringComparison.OrdinalIgnoreCase))
+        // SECURITY: the OIDC sign-in resolver links a non-admin to an IdP
+        // account whose verified email matches this address. Setting it to
+        // an address the caller controls and then signing in at a provider
+        // that bypasses the plugin's 2FA would plant the same 2FA-free
+        // login that Oidc/LinkBegin refuses without proof, so a user who
+        // already has a factor needs fresh proof here whatever the mode.
+        // Clearing the address cannot create a match and keeps the mode rules.
+        var reducesProtection = !string.IsNullOrEmpty(email)
+            && config.OidcProviders.Any(p => p.Enabled && p.BypassPluginTwoFa)
+            && SelfServiceFactors.HasAny(await _store.GetUserDataAsync(userId).ConfigureAwait(false), config);
+        var (stepUp, proven) = await EnforceSelfServiceStepUpAsync(userId, req, reducesProtection).ConfigureAwait(false);
+        if (stepUp is not null) return stepUp;
+
+        lock (Plugin.MailboxLock)
         {
-            // SECURITY: the OIDC sign-in resolver links a non-admin to an IdP
-            // account whose verified email matches this address. Setting it to
-            // an address the caller controls and then signing in at a provider
-            // that bypasses the plugin's 2FA would plant the same 2FA-free
-            // login that Oidc/LinkBegin refuses without proof, so a user who
-            // already has a factor needs fresh proof here whatever the mode.
-            // Clearing the address cannot create a match and keeps the mode rules.
-            var reducesProtection = !string.IsNullOrEmpty(email)
-                && config.OidcProviders.Any(p => p.Enabled && p.BypassPluginTwoFa)
-                && SelfServiceFactors.HasAny(await _store.GetUserDataAsync(userId).ConfigureAwait(false), config);
-            var stepUp = await EnforceSelfServiceStepUpAsync(userId, req.Code, req.StepUpToken,
-                requireProof: reducesProtection, recoveryContact: true, currentPassword: req.CurrentPassword).ConfigureAwait(false);
-            if (stepUp is not null) return stepUp;
+            config = plugin.Configuration;
+            var live = config.FindUserEmail(key);
+            if (live?.Version != previousVersion
+                || !Configuration.UserEmailEntry.SameMailbox(live?.Email ?? string.Empty, previousEmail)
+                || (!proven && config.PasswordRecoverySecondChannel != Configuration.PasswordRecoverySecondChannel.Off))
+            {
+                return Conflict(new { message = "Your settings changed while saving. Try again." });
+            }
 
-            config.SetUserEmail(userId.ToString("N"), string.IsNullOrEmpty(email) ? null : email);
-            Plugin.Instance!.SaveConfiguration();
+            config.SetUserEmail(key, string.IsNullOrEmpty(email) ? null : email);
+            plugin.SaveConfiguration();
         }
 
-        if (isNewAddress && config.WelcomeEmailEnabled)
+        if (!string.IsNullOrEmpty(email) && config.WelcomeEmailEnabled)
         {
             // At most three welcome emails per account a day, however often
             // the address changes. The save itself never depends on it.
@@ -2660,14 +2690,13 @@ public class TwoFactorAuthController : ControllerBase
         // The linked chat receives the sign-in and step-up codes, so linking
         // one is a factor change. Confirm does not ask again: step-up tokens
         // are single use, and a pending link only exists after this check.
-        var stepUp = await EnforceSelfServiceStepUpAsync(userId, req.Code, req.StepUpToken,
-            recoveryContact: true, currentPassword: req.CurrentPassword).ConfigureAwait(false);
+        var (stepUp, proven) = await EnforceSelfServiceStepUpAsync(userId, req).ConfigureAwait(false);
         if (stepUp is not null) return stepUp;
 
         // Issue a code BOUND to this chat, then send it there. Reading it back
         // (next call) proves the user controls this chat.
         var enrollment = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
-        var code = _emailOtpService.GenerateTelegramLinkCode(userId, chatId, enrollment.TelegramVersion);
+        var code = _emailOtpService.GenerateTelegramLinkCode(userId, chatId, enrollment.TelegramVersion, proven);
         if (string.IsNullOrEmpty(code))
         {
             return StatusCode(StatusCodes.Status429TooManyRequests, new { message = "Too many attempts. Try again in a few minutes." });
@@ -2693,7 +2722,8 @@ public class TwoFactorAuthController : ControllerBase
     {
         var userId = GetCurrentUserId();
         var code = req.Code?.Trim() ?? string.Empty;
-        var chatId = _emailOtpService.ConfirmTelegramLinkCode(userId, code, out var version);
+        var (chatId, version, proven, restart) = _emailOtpService.ConsumeTelegramLink(userId, code);
+        if (restart) return RestartEnrollment();
         if (chatId is null)
         {
             return Unauthorized(new { message = "That code is wrong or has expired. Start again." });
@@ -2702,11 +2732,13 @@ public class TwoFactorAuthController : ControllerBase
         var linked = false;
         await _store.MutateAsync(userId, ud =>
         {
-            if (ud.TelegramVersion != version) return;
+            restart = RecoveryChannels.RequiresRestart(proven);
+            if (restart || ud.TelegramVersion != version) return;
             ud.TelegramVersion = Guid.NewGuid();
             ud.TelegramChatId = chatId;
             linked = true;
         }).ConfigureAwait(false);
+        if (restart) return RestartEnrollment();
         if (!linked) return Unauthorized(new { message = "That code is wrong or has expired. Start again." });
         _logger.LogInformation("[2FA] Telegram chat linked for user {UserId}", userId);
         return Ok(new { linked = true, chatIdMasked = MaskChatId(chatId) });
@@ -2720,8 +2752,10 @@ public class TwoFactorAuthController : ControllerBase
     {
         var userId = GetCurrentUserId();
         // Keep DELETE compatible. A password is only accepted in a JSON body.
-        var stepUp = await EnforceSelfServiceStepUpAsync(userId, request?.Code ?? code, request?.StepUpToken ?? stepUpToken,
-            recoveryContact: true, currentPassword: request?.CurrentPassword).ConfigureAwait(false);
+        request ??= new RecoveryContactRequest();
+        request.Code ??= code;
+        request.StepUpToken ??= stepUpToken;
+        var (stepUp, _) = await EnforceSelfServiceStepUpAsync(userId, request).ConfigureAwait(false);
         if (stepUp is not null) return stepUp;
 
         await _store.MutateAsync(userId, ud =>
@@ -4518,8 +4552,7 @@ public class TwoFactorAuthController : ControllerBase
         var email = cfg.GetUserEmail(userId.ToString("N"));
         // [#285] A Telegram-linked user can get the step-up code without email.
         var data = await _store.GetUserDataAsync(userId).ConfigureAwait(false);
-        var hasTelegram = !string.IsNullOrEmpty(data.TelegramChatId);
-        if (string.IsNullOrEmpty(email) && !hasTelegram)
+        if (!SelfServiceFactors.HasCodeDestination(data, email))
             return BadRequest(new { message = "No email or linked Telegram configured for your account." });
         var jellyfinUser = _userManager.GetUserById(userId);
         var username = jellyfinUser?.Username ?? userId.ToString();
@@ -5452,12 +5485,11 @@ public class TwoFactorAuthController : ControllerBase
     {
         if (!SmsGateway.ValidNumber(request.Phone)) return BadRequest(new { message = "Enter an E.164 phone number." });
         var id = GetCurrentUserId();
-        var guard = await EnforceSelfServiceStepUpAsync(id, request.Code, request.StepUpToken,
-            recoveryContact: true, currentPassword: request.CurrentPassword).ConfigureAwait(false);
+        var (guard, proven) = await EnforceSelfServiceStepUpAsync(id, request).ConfigureAwait(false);
         if (guard is not null) return guard;
         var config = Plugin.Instance?.Configuration;
         if (config is null || !config.SmsGatewayEnabled) return StatusCode(503, new { message = "SMS is unavailable." });
-        return DeliveryResult(await Channels.LinkAsync(id, config, request.Phone!).ConfigureAwait(false));
+        return DeliveryResult(await Channels.LinkAsync(id, config, request.Phone!, proven).ConfigureAwait(false));
     }
 
     [HttpPost("Phone/Confirm")]
@@ -5466,18 +5498,25 @@ public class TwoFactorAuthController : ControllerBase
     {
         // Link consumed the step-up token. Only a pending challenge created
         // there can supply the number, never the confirmation request.
-        if (!await Channels.ConfirmAsync(GetCurrentUserId(), request.Code).ConfigureAwait(false))
+        var result = await Channels.ConfirmAsync(GetCurrentUserId(), request.Code).ConfigureAwait(false);
+        if (result == RecoveryChannels.Confirmation.Restart) return RestartEnrollment();
+        if (result != RecoveryChannels.Confirmation.Accepted)
             return BadRequest(new { message = "Invalid or expired verification code." });
         return Ok(new { verified = true });
     }
+
+    private ActionResult RestartEnrollment() => StatusCode(StatusCodes.Status403Forbidden, new
+    {
+        message = "Start the change again to confirm it.",
+        restartRequired = true,
+    });
 
     [HttpPost("Phone/Remove")]
     [Authorize]
     public async Task<IActionResult> RemovePhone([FromBody] PhoneRequest request)
     {
         var id = GetCurrentUserId();
-        var guard = await EnforceSelfServiceStepUpAsync(id, request.Code, request.StepUpToken,
-            recoveryContact: true, currentPassword: request.CurrentPassword).ConfigureAwait(false);
+        var (guard, _) = await EnforceSelfServiceStepUpAsync(id, request).ConfigureAwait(false);
         if (guard is not null) return guard;
         await Channels.ClearAsync(id).ConfigureAwait(false);
         return Ok(new { removed = true });
@@ -5704,8 +5743,11 @@ public class TwoFactorAuthController : ControllerBase
             var plugin = Plugin.Instance;
             if (plugin is not null)
             {
-                plugin.Configuration.SetUserEmail(userId.ToString("N"), null);
-                plugin.SaveConfiguration();
+                lock (Plugin.MailboxLock)
+                {
+                    plugin.Configuration.SetUserEmail(userId.ToString("N"), null);
+                    plugin.SaveConfiguration();
+                }
             }
 
             _logger.LogInformation(

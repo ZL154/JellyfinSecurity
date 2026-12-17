@@ -4,23 +4,21 @@ using Jellyfin.Plugin.TwoFactorAuth.Models;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Services;
 
-/// <summary>[#248] The factors a self-service step-up can verify: a confirmed
-/// authenticator app, a passkey, a linked identity provider (re-authenticated
-/// with prompt=login), or the email code when the server allows it and the
-/// account has an address on file, which is what sign-in checks for the email
-/// factor. The step-up gate, disabling 2FA and app password creation share this
-/// list, so any factor that can confirm a change can also back an app password.
-/// Creation used to accept only the authenticator app, which left accounts that
-/// sign in through SSO, or with a passkey, no way to create one.
-/// <see cref="UserTwoFactorData.EmailOtpPreferred"/> still counts for data that
-/// has it set, but the plugin itself never sets it.</summary>
+/// <summary>Ordinary self-service changes and app passwords share the
+/// enrollment rules. Protected recovery contacts use every proof the
+/// step-up gate can verify, including a remaining recovery code.</summary>
 internal static class SelfServiceFactors
 {
-    internal static bool HasAny(UserTwoFactorData data, PluginConfiguration config)
-        => (data.TotpEnabled && data.TotpVerified)
+    internal static bool HasAny(UserTwoFactorData data, PluginConfiguration config, bool recoveryContact = false)
+        => (recoveryContact ? !string.IsNullOrEmpty(data.EncryptedTotpSecret) : data.TotpEnabled && data.TotpVerified)
            || PasskeyPolicy.HasUsable(data, config)
-           // A retired link can no longer re-authenticate the user.
            || data.SsoLinks.Any(l => !l.IsRetired)
-           || (config.EmailOtpEnabled
-               && (data.EmailOtpPreferred || !string.IsNullOrEmpty(config.GetUserEmail(data.UserId.ToString("N")))));
+           || (recoveryContact && data.RecoveryCodes.Any(c => !c.Used && !string.IsNullOrEmpty(c.Hash)))
+           || (config.EmailOtpEnabled && HasOtpFactor(data, config.GetUserEmail(data.UserId.ToString("N")), recoveryContact));
+
+    private static bool HasOtpFactor(UserTwoFactorData data, string? email, bool recoveryContact)
+        => recoveryContact ? HasCodeDestination(data, email) : data.EmailOtpPreferred || !string.IsNullOrEmpty(email);
+
+    internal static bool HasCodeDestination(UserTwoFactorData data, string? email)
+        => !string.IsNullOrEmpty(email) || !string.IsNullOrEmpty(data.TelegramChatId);
 }

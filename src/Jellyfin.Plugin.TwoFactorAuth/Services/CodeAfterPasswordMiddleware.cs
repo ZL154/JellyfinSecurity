@@ -287,7 +287,7 @@ public class CodeAfterPasswordMiddleware
 
     private async Task<bool> PasswordPartMatchesAsync(User user, string password)
     {
-        var provider = FindPasswordProvider(user);
+        var provider = FindPasswordProvider(_appHost, user);
         if (provider is null)
         {
             _logger.LogDebug("[2FA] Code after password: '{User}' signs in through another authentication provider; left to the challenge", user.Username);
@@ -468,16 +468,16 @@ public class CodeAfterPasswordMiddleware
     internal static bool WasVerifiedFor(HttpContext? context, Guid userId)
         => userId != Guid.Empty && VerifiedUser(context) == userId;
 
-    private IAuthenticationProvider? FindPasswordProvider(User user)
+    internal static IAuthenticationProvider? FindPasswordProvider(IApplicationHost host, User user)
     {
-        var providers = _appHost.GetExports<IAuthenticationProvider>(false).ToList();
+        var providers = host.GetExports<IAuthenticationProvider>(false).ToList();
         var index = PasswordProviderIndex(
             user.AuthenticationProviderId,
             providers.Select(p => (p.GetType().FullName, p.IsEnabled)).ToList());
         return index < 0 ? null : providers[index];
     }
 
-    private static async Task<bool> PasswordMatchesAsync(IAuthenticationProvider provider, User user, string password)
+    internal static async Task<bool> PasswordMatchesAsync(IAuthenticationProvider provider, User user, string password)
     {
         try
         {

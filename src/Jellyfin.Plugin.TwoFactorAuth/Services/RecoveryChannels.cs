@@ -40,10 +40,16 @@ public sealed class RecoveryChannels
 
     private readonly Dictionary<string, Queue<DateTimeOffset>> _chatSends = new(StringComparer.Ordinal);
 
-    private sealed class PendingPhone(string phone, DeliveryCode code, DateTimeOffset expires, Guid version)
+    internal enum Confirmation { Invalid, Restart, Accepted }
+
+    internal static bool RequiresRestart(bool proven)
+        => !proven && Plugin.Instance?.Configuration.PasswordRecoverySecondChannel != PasswordRecoverySecondChannel.Off;
+
+    private sealed class PendingPhone(string phone, DeliveryCode code, DateTimeOffset expires, Guid version, bool proven)
     {
         internal string Phone { get; } = phone;
         internal Guid Version { get; } = version;
+        internal bool Proven { get; } = proven;
         internal DeliveryCode Code { get; } = code;
         internal DateTimeOffset Expires { get; } = expires;
         internal bool Delivered { get; set; }
@@ -79,7 +85,7 @@ public sealed class RecoveryChannels
     internal Task<Delivery> TestAsync(PluginConfiguration config, string phone)
         => _sms.SendAsync(config, phone, DeliveryCode.Generate());
 
-    internal async Task<Delivery> LinkAsync(Guid id, PluginConfiguration config, string phone)
+    internal async Task<Delivery> LinkAsync(Guid id, PluginConfiguration config, string phone, bool proven)
     {
         var limit = _links.CheckAndRecord(id.ToString("N"), 1, TimeSpan.FromSeconds(Cooldown(config)));
         if (!limit.allowed) return Delivery.Limited(limit.retryAfterSeconds);
@@ -92,7 +98,7 @@ public sealed class RecoveryChannels
         var code = DeliveryCode.Generate();
         var expires = Now.AddMinutes(Minutes(config));
         var user = await ReadAsync(id).ConfigureAwait(false);
-        var pending = new PendingPhone(phone, new DeliveryCode(code, expires), expires, user.RecoveryPhoneVersion);
+        var pending = new PendingPhone(phone, new DeliveryCode(code, expires), expires, user.RecoveryPhoneVersion, proven);
         _pending[id] = pending;
         var result = await _sms.SendAsync(config, phone, code).ConfigureAwait(false);
         // A clear or a newer link during the HTTP request wins.
@@ -107,33 +113,45 @@ public sealed class RecoveryChannels
         return result;
     }
 
-    internal async Task<bool> ConfirmAsync(Guid id, string? input)
+    internal async Task<Confirmation> ConfirmAsync(Guid id, string? input)
     {
-        if (!_pending.TryGetValue(id, out var pending)) return false;
+        if (!_pending.TryGetValue(id, out var pending)) return Confirmation.Invalid;
         lock (pending)
         {
-            if (!pending.Delivered) return false;
+            if (RequiresRestart(pending.Proven))
+            {
+                _pending.TryRemove(new KeyValuePair<Guid, PendingPhone>(id, pending));
+                return Confirmation.Restart;
+            }
+
+            if (!pending.Delivered) return Confirmation.Invalid;
             if (!pending.Code.Matches(input, Now))
             {
                 if (++pending.Failures >= 5 || pending.Expires <= Now)
                     _pending.TryRemove(new KeyValuePair<Guid, PendingPhone>(id, pending));
-                return false;
+                return Confirmation.Invalid;
             }
         }
 
         // Consume under the same user lock as clear, so two confirmations
         // cannot both succeed or put a cleared number back.
-        var accepted = false;
+        var result = Confirmation.Invalid;
         await _store.MutateAsync(id, user =>
         {
             if (!_pending.TryRemove(new KeyValuePair<Guid, PendingPhone>(id, pending)) || pending.Expires <= Now) return;
+            if (RequiresRestart(pending.Proven))
+            {
+                result = Confirmation.Restart;
+                return;
+            }
+
             if (user.RecoveryPhoneVersion != pending.Version) return;
             user.RecoveryPhoneVersion = Guid.NewGuid();
             user.RecoveryPhone = pending.Phone;
             user.RecoveryPhoneVerifiedAt = Now.UtcDateTime;
-            accepted = true;
+            result = Confirmation.Accepted;
         }).ConfigureAwait(false);
-        return accepted;
+        return result;
     }
 
     internal Task ClearAsync(Guid id) => _store.MutateAsync(id, user =>

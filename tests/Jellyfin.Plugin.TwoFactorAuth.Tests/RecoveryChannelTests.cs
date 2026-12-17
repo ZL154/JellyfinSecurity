@@ -39,6 +39,8 @@ public sealed partial class RecoveryChannelTests : IDisposable
     private readonly ILogger<SmsGateway> _logger = Substitute.For<ILogger<SmsGateway>>();
     private readonly ServiceProvider _services;
     private readonly PluginConfiguration _config;
+    private readonly IApplicationHost _host = Substitute.For<IApplicationHost>();
+    private readonly EmailOtpService _email;
     private readonly UserTwoFactorStore _store;
     private readonly TotpService _totp;
     private readonly SmsGateway _gateway;
@@ -54,7 +56,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
         var paths = TestApplicationPaths.Create(out _sandbox);
         var serializer = Substitute.For<IXmlSerializer>();
         serializer.DeserializeFromFile(typeof(PluginConfiguration), Arg.Any<string>()).Returns(new PluginConfiguration());
-        _config = new Plugin(paths, serializer, Substitute.For<IApplicationHost>(), NullLogger<Plugin>.Instance).Configuration;
+        _config = new Plugin(paths, serializer, _host, NullLogger<Plugin>.Instance).Configuration;
         _config.EnablePasswordRecovery = true;
         _config.SmtpHost = "smtp.example.test";
         _config.SmtpFromAddress = "sender@example.test";
@@ -66,7 +68,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
         _users.GetUserById(_user.Id).Returns(_user);
         _store = new UserTwoFactorStore(paths, Substitute.For<IServiceProvider>());
         _totp = new TotpService(paths, NullLogger<TotpService>.Instance);
-        var email = new EmailOtpService(NullLogger<EmailOtpService>.Instance, () => _config);
+        _email = new EmailOtpService(NullLogger<EmailOtpService>.Instance, () => Plugin.Instance?.Configuration);
         _gateway = new SmsGateway(_logger, _handler, _clock,
             (_, _) => Task.FromResult(new[] { IPAddress.Parse("192.0.2.1") }));
         var channels = new RecoveryChannels(_store, _totp, _gateway, (chat, text) =>
@@ -75,12 +77,12 @@ public sealed partial class RecoveryChannelTests : IDisposable
             _telegram = text;
             return Task.FromResult((true, (string?)null));
         }, _clock);
-        _reset = new PasswordResetService(_users, _sessions, email, _resetLog, channels);
+        _reset = new PasswordResetService(_users, _sessions, _email, _resetLog, channels);
         _services = new ServiceCollection().AddSingleton(_reset).AddSingleton(channels).BuildServiceProvider();
         var score = new SecurityScoreService(_store, null!, _users, paths, NullLogger<SecurityScoreService>.Instance);
         _export = new ConfigExportService(_store, score, NullLogger<ConfigExportService>.Instance, () => _config);
         _api = new TwoFactorAuthController(
-            store: _store, challengeStore: _challenges, totpService: _totp, emailOtpService: email,
+            store: _store, challengeStore: _challenges, totpService: _totp, emailOtpService: _email,
             deviceTokenService: null!, devicePairingService: null!, notificationService: null!,
             sessionManager: _sessions, userManager: _users, cookieSigner: null!, rateLimiter: new RateLimiter(),
             recoveryCodes: null!, appPasswords: null!, pendingPairings: null!, deviceManager: null!,

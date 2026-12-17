@@ -6,9 +6,7 @@ using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Models;
 using Jellyfin.Plugin.TwoFactorAuth.Services;
 using Jellyfin.Server.Implementations.Users;
-using MediaBrowser.Common;
 using MediaBrowser.Controller.Authentication;
-using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Mvc;
 using NSubstitute;
 using Xunit;
@@ -49,6 +47,7 @@ public sealed partial class RecoveryChannelTests
     [InlineData("unlink")]
     public async Task Recovery_contacts_without_factors_require_a_password(string action)
     {
+        InstallPasswordProvider();
         _config.EmailOtpEnabled = false;
         _config.WelcomeEmailEnabled = false;
         _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
@@ -197,12 +196,12 @@ public sealed partial class RecoveryChannelTests
     [Fact]
     public async Task Password_proof_checks_the_user_without_a_session_and_limits_attempts()
     {
-        _user.Password = "stored";
+        _user.InvalidLoginAttemptCount = 3;
         _config.EmailOtpEnabled = false;
         _config.WelcomeEmailEnabled = false;
         _config.SetUserEmail(_user.Id.ToString("N"), "initial@example.test");
         var oldLink = Token();
-        _users.AuthenticateUser(_user.Username, "correct", Arg.Any<string>(), false).Returns(_user);
+        var builtin = InstallPasswordProvider();
         Assert.Equal(403, Status(await _api.LinkTelegram(new() { ChatId = "4242" })));
         Assert.Equal(403, Status(await _api.RemovePhone(new())));
         Assert.Equal(200, Status(await _api.SetMyEmail(new() { Email = "next@example.test", CurrentPassword = "correct" })));
@@ -210,7 +209,9 @@ public sealed partial class RecoveryChannelTests
         for (var i = 0; i < 4; i++)
             Assert.Equal(403, Status(await _api.RemovePhone(new() { CurrentPassword = "wrong" })));
         Assert.Equal(429, Status(await _api.LinkPhone(new() { Phone = Other, CurrentPassword = "correct" })));
-        await _users.Received(5).AuthenticateUser(_user.Username, Arg.Any<string>(), Arg.Any<string>(), false);
+        Assert.Equal(5, builtin.Checks);
+        Assert.Equal(3, _user.InvalidLoginAttemptCount);
+        await _users.DidNotReceiveWithAnyArgs().AuthenticateUser(default!, default!, default!, false);
         Assert.Empty(_sessions.ReceivedCalls());
         Assert.Equal(0, (await _store.GetUserDataAsync(_user.Id)).FailedAttemptCount);
     }
@@ -218,11 +219,12 @@ public sealed partial class RecoveryChannelTests
     [Fact]
     public async Task Password_cannot_replace_an_existing_factor_and_off_preserves_legacy_behavior()
     {
-        _user.Password = "stored";
+        var builtin = InstallPasswordProvider();
         _config.EmailOtpEnabled = true;
         _config.SetUserEmail(_user.Id.ToString("N"), "owner@example.test");
         _config.SelfServiceStepUpMode = SelfServiceStepUpMode.Off;
         Assert.Equal(403, Status(await _api.RemovePhone(new() { CurrentPassword = "correct" })));
+        Assert.Equal(0, builtin.Checks);
         await _users.DidNotReceiveWithAnyArgs().AuthenticateUser(default!, default!, default!, false);
         _config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.Off;
         Assert.Equal(200, Status(await _api.UnlinkTelegram()));
@@ -242,28 +244,28 @@ public sealed partial class RecoveryChannelTests
         Assert.Equal(remote, SmsGateway.SelectAddress([remote], [remote], true, false));
     }
 
+    private DefaultAuthenticationProvider InstallPasswordProvider()
+    {
+        var builtin = new DefaultAuthenticationProvider();
+        _user.AuthenticationProviderId = SignInProviderRestore.JellyfinDefaultProviderId;
+        _user.Password = "stored";
+        builtin.SetPassword(_user, "correct");
+        _host.GetExports<IAuthenticationProvider>(false).Returns(new IAuthenticationProvider[] { builtin });
+        return builtin;
+    }
+
     [Fact]
     public async Task Password_proof_delegates_only_the_account_password_to_the_builtin_provider()
     {
-        var host = Substitute.For<IApplicationHost>();
-        host.Resolve<IUserManager>().Returns(_users);
-        var provider = new TwoFactorAuthProvider(host, _store, _challenges, null!, null!, null!,
-            null!, new RateLimiter(), null!, null!, null!, null!, null!);
-        var builtin = new DefaultAuthenticationProvider();
+        var builtin = InstallPasswordProvider();
         _user.AuthenticationProviderId = SignInProviderRestore.PluginProviderId;
-        _user.Password = "stored";
-        builtin.SetPassword(_user, "correct");
-        host.GetExports<IAuthenticationProvider>(false).Returns(new IAuthenticationProvider[] { provider, builtin });
-        _users.AuthenticateUser(_user.Username, Arg.Any<string>(), Arg.Any<string>(), false).Returns(async call =>
-        {
-            await Task.Yield();
-            await provider.Authenticate(_user.Username, call.ArgAt<string>(1));
-            return (Jellyfin.Database.Implementations.Entities.User?)_user;
-        });
-
-        Assert.False(await TwoFactorAuthProvider.CheckContactPasswordAsync(_users, _user.Id, "wrong", null));
-        Assert.True(await TwoFactorAuthProvider.CheckContactPasswordAsync(_users, _user.Id, "correct", null));
+        var plugin = new TwoFactorAuthProvider(_host, _store, _challenges, null!, null!, null!,
+            null!, new RateLimiter(), null!, null!, null!, null!, null!);
+        _host.GetExports<IAuthenticationProvider>(false).Returns(new IAuthenticationProvider[] { plugin, builtin });
+        Assert.Equal(403, Status(await _api.RemovePhone(new() { CurrentPassword = "wrong" })));
+        Assert.Equal(200, Status(await _api.RemovePhone(new() { CurrentPassword = "correct" })));
         Assert.Equal(2, builtin.Checks);
+        await _users.DidNotReceiveWithAnyArgs().AuthenticateUser(default!, default!, default!, false);
         Assert.Equal(0, (await _store.GetUserDataAsync(_user.Id)).FailedAttemptCount);
         Assert.Empty(_sessions.ReceivedCalls());
     }
@@ -298,7 +300,7 @@ public sealed partial class RecoveryChannelTests
         server.Config.PasswordRecoverySecondChannel = PasswordRecoverySecondChannel.WhenAvailable;
         using var probe = await server.Client.DeleteAsync("/TwoFactorAuth/Telegram");
         Assert.Equal(HttpStatusCode.Forbidden, probe.StatusCode);
-        Assert.True((await probe.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("passwordRequired").GetBoolean());
+        Assert.True((await probe.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("passwordUnavailable").GetBoolean());
 
         server.Config.EmailOtpEnabled = true;
         server.Config.SetUserEmail(server.Admin.ToString("N"), "owner@example.test");
