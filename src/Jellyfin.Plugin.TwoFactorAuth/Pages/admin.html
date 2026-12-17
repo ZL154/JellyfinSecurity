@@ -715,6 +715,69 @@
                                     <div class="tfa-help" data-i18n-key="tfa.admin.settings.hide_builtin_forgot_help">Only applies when the above is enabled. Removes Jellyfin's native forgot-password link so users see only the plugin's reset flow. Turn off to keep both.</div>
                                 </div>
                             </div>
+                            <!-- [#374] A second check after the emailed reset link, and the SMS gateway that can carry its code. -->
+                            <div class="tfa-row tfa-row-stack" style="margin-top:10px;">
+                                <label for="cfgPasswordRecoverySecondChannel" style="font-weight:500;" data-i18n-key="tfa.admin.settings.lbl_recovery_second">Second check for password resets</label>
+                                <select id="cfgPasswordRecoverySecondChannel" class="tfa-input" style="width:100%;max-width:640px;">
+                                    <option value="Off" data-i18n-key="tfa.admin.settings.recovery_second_off">Off: the emailed link is enough</option>
+                                    <option value="WhenAvailable" data-i18n-key="tfa.admin.settings.recovery_second_when_available">When available: also ask for a code when the user has a way to get one</option>
+                                    <option value="Required" data-i18n-key="tfa.admin.settings.recovery_second_required">Required: always ask for a code; users who cannot get one ask an administrator</option>
+                                </select>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.settings.recovery_second_help">After the emailed link, the reset page asks for a code sent by text message or Telegram, or one from the user's authenticator app. Email is never the second check, since the link already went there. Telegram counts only for a private chat with the bot. Sign-in is not affected.</div>
+                                <div style="display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap;">
+                                    <label for="cfgRecoveryCodeTtlMinutes" style="margin:0;" data-i18n-key="tfa.admin.settings.lbl_recovery_code_ttl">Code lifetime (minutes)</label>
+                                    <input type="number" id="cfgRecoveryCodeTtlMinutes" class="tfa-input" style="width:80px;" min="1" max="30" />
+                                    <label for="cfgRecoveryResendSeconds" style="margin:0 0 0 12px;" data-i18n-key="tfa.admin.settings.lbl_recovery_resend">Wait before a new code (seconds)</label>
+                                    <input type="number" id="cfgRecoveryResendSeconds" class="tfa-input" style="width:90px;" min="1" max="1800" />
+                                </div>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.settings.recovery_timing_help">The lifetime applies to codes sent by text message or Telegram and to phone confirmations, from 1 to 30 minutes. The wait counts per reset link, per Telegram chat and per user adding a phone, from 1 to 1800 seconds.</div>
+                            </div>
+                            <!-- [#374] SMS gateway: any HTTP SMS service, called with the templates below. -->
+                            <div class="tfa-row tfa-row-stack" style="margin-top:10px;">
+                                <label class="tfa-check-label"><input type="checkbox" id="cfgSmsGatewayEnabled" is="emby-checkbox" /> <span data-i18n-key="tfa.admin.settings.opt_sms_gateway">Send password recovery codes by text message through an SMS gateway</span></label>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.settings.sms_gateway_help">Users can then add a phone on their Setup page. The plugin calls your SMS service over HTTP with the templates below. A 2xx answer means the gateway accepted the message, not that the phone received it.</div>
+                                <div style="padding-left:24px;display:flex;flex-direction:column;gap:6px;width:100%;max-width:760px;box-sizing:border-box;">
+                                    <label for="cfgSmsGatewayUrl" data-i18n-key="tfa.admin.settings.lbl_sms_url">Gateway URL</label>
+                                    <input type="text" id="cfgSmsGatewayUrl" class="tfa-input" style="width:100%;" placeholder="https://sms.example.com/api/send" autocomplete="off" />
+                                    <div class="tfa-help" style="margin:0;" data-i18n-key="tfa.admin.settings.sms_url_help">A public address must use HTTPS. An address on your own network (HTTP or HTTPS, loopback included) also needs "Allow notifications to private/LAN addresses" under Push Notifications. Link-local and cloud metadata addresses are always refused. Prefer HTTPS everywhere: over HTTP the credentials, phone number and code cross the network in clear text.</div>
+                                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
+                                        <label for="cfgSmsGatewayMethod" style="margin:0;" data-i18n-key="tfa.admin.settings.lbl_sms_method">Method</label>
+                                        <select id="cfgSmsGatewayMethod" class="tfa-input" style="width:110px;">
+                                            <option value="POST">POST</option>
+                                            <option value="GET">GET</option>
+                                        </select>
+                                        <label for="cfgSmsGatewayContentType" style="margin:0 0 0 12px;" data-i18n-key="tfa.admin.settings.lbl_sms_content_type">Content type</label>
+                                        <input type="text" id="cfgSmsGatewayContentType" class="tfa-input" style="width:280px;" list="smsContentTypes" placeholder="application/json" autocomplete="off" />
+                                        <datalist id="smsContentTypes"><option value="application/json"></option><option value="application/x-www-form-urlencoded"></option></datalist>
+                                    </div>
+                                    <div class="tfa-note warn" id="smsGetWarning" style="display:none;margin:4px 0 0;" data-i18n-key="tfa.admin.settings.sms_get_warning">GET puts the phone number and verification code in the URL. Gateways and proxies may log it. POST is recommended.</div>
+                                    <label for="cfgSmsGatewayHeaders" style="margin-top:6px;" data-i18n-key="tfa.admin.settings.lbl_sms_headers">Headers (one per line, Name: Value)</label>
+                                    <textarea id="cfgSmsGatewayHeaders" class="tfa-input" placeholder="Authorization: Bearer abc123&#10;X-Api-Key: ..."></textarea>
+                                    <div class="tfa-help" style="margin:0;" data-i18n-key="tfa.admin.settings.sms_headers_help">Keep credentials here, never in the URL or the templates. A saved value shows as "(saved)": leave the line as it is to keep it, type a new value to replace it, or delete the line to remove the header. Each header name can appear once. After a change of the gateway's scheme, host or port, type every value again.</div>
+                                    <label for="cfgSmsGatewayBodyTemplate" style="margin-top:6px;" data-i18n-key="tfa.admin.settings.lbl_sms_body">Request template</label>
+                                    <textarea id="cfgSmsGatewayBodyTemplate" class="tfa-input" placeholder="{&quot;phone&quot;:&quot;{phone}&quot;,&quot;message&quot;:&quot;{message}&quot;}"></textarea>
+                                    <div class="tfa-help" style="margin:0;" data-i18n-key="tfa.admin.settings.sms_body_help">Must contain {phone} and {message}. With application/json, or any +json type, each value is escaped as the contents of a JSON string, so put quotes around it: {"phone":"{phone}","message":"{message}"}. With application/x-www-form-urlencoded, or with GET, each value is percent-encoded: to={phone}&amp;text={message}. GET adds the result to the URL's query and ignores the content type.</div>
+                                    <label for="cfgSmsMessageTemplate" style="margin-top:6px;" data-i18n-key="tfa.admin.settings.lbl_sms_message">Message</label>
+                                    <input type="text" id="cfgSmsMessageTemplate" class="tfa-input" style="width:100%;" placeholder="{server} verification code: {code}. Expires in {minutes} minutes." />
+                                    <div class="tfa-help" style="margin:0;" data-i18n-key="tfa.admin.settings.sms_message_help">The text the phone receives. Must contain {code}. {minutes} is the code lifetime and {server} the issuer name from the authenticator settings.</div>
+                                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                                        <label for="cfgSmsPerPhonePerDay" style="margin:0;" data-i18n-key="tfa.admin.settings.lbl_sms_per_phone">Per phone per day</label>
+                                        <input type="number" id="cfgSmsPerPhonePerDay" class="tfa-input" style="width:80px;" min="0" />
+                                        <label for="cfgSmsGlobalPerDay" style="margin:0 0 0 12px;" data-i18n-key="tfa.admin.settings.lbl_sms_global">All phones per day</label>
+                                        <input type="number" id="cfgSmsGlobalPerDay" class="tfa-input" style="width:90px;" min="0" />
+                                        <label for="cfgSmsPerResetToken" style="margin:0 0 0 12px;" data-i18n-key="tfa.admin.settings.lbl_sms_per_link">Per reset link</label>
+                                        <input type="number" id="cfgSmsPerResetToken" class="tfa-input" style="width:80px;" min="0" />
+                                    </div>
+                                    <div class="tfa-help" style="margin:0;" data-i18n-key="tfa.admin.settings.sms_limits_help">Messages allowed in a rolling 24 hours for one phone number and for the whole server, and for one reset link. 0 stops that kind of message. Rejected and failed attempts count too. The counters start over when Jellyfin restarts.</div>
+                                    <div class="tfa-note warn" id="smsSaveError" role="alert" style="display:none;margin:6px 0 0;"></div>
+                                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                                        <input type="tel" id="cfgSmsTestPhone" class="tfa-input" style="width:200px;" placeholder="+14155550123" autocomplete="off" aria-label="Phone number for the test message" data-i18n-aria-label="tfa.admin.settings.sms_test_phone_label" />
+                                        <button type="button" class="tfa-btn" id="btnTestSms" data-i18n-key="tfa.admin.settings.btn_test_sms">Send test SMS</button>
+                                        <span id="smsTestResult" role="status" style="font-size:13px;"></span>
+                                    </div>
+                                    <div class="tfa-help" style="margin:0;" data-i18n-key="tfa.admin.settings.sms_test_help">Saves the SMS settings first, then sends a test message to this number in international format. Only the gateway's HTTP status is shown.</div>
+                                </div>
+                            </div>
                             <!-- [v2.5.14] (issue #100, Re4mstr): OIDC onboarding password policy. -->
                             <div class="tfa-row tfa-row-stack">
                                 <label data-i18n-key="tfa.admin.settings.lbl_onboarding_pw">OIDC onboarding password policy</label>

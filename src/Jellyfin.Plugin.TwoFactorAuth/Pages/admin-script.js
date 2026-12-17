@@ -889,36 +889,66 @@
                             t.textContent = open ? _tr('tfa.admin.users.details', '▸ details') : _tr('tfa.admin.users.hide', '▾ hide');
                             if (!open) {
                                 var content = det.querySelector('.tfa-details-content');
-                                if (content && content.dataset.loaded === '0') {
-                                    content.dataset.loaded = '1';
-                                    content.innerHTML = escapeHtml(_tr('tfa.admin.common.loading', 'Loading…'));
-                                    // [v2.5.21] (#156, MilesTEG1) Read the
-                                    // non-sensitive Summary endpoint, not
-                                    // Export. Export is step-up gated
-                                    // (ExportWithSecrets), so on any server with
-                                    // StepUpLevel >= Destructive this plain
-                                    // fetch always came back 403 and every
-                                    // details row read "Failed to load details".
-                                    apiGet('TwoFactorAuth/Users/' + uid + '/Summary').then(function(exp) {
-                                        var trusted = (exp.devices && exp.devices.trusted) || [];
-                                        var paired = (exp.devices && exp.devices.paired) || [];
-                                        var passkeys = (exp.twoFactor && exp.twoFactor.passkeys) || [];
-                                        var apps = (exp.twoFactor && exp.twoFactor.appPasswords) || [];
-                                        content.innerHTML =
-                                            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;">' +
-                                              renderDetailList(_tr('tfa.admin.users.detail_trusted', 'Trusted browsers') + ' (' + trusted.length + ')', trusted, function(d) { return escapeHtml(d.deviceName) + ' <span class="muted">' + new Date(d.lastUsedAt).toLocaleDateString() + '</span>'; }) +
-                                              renderDetailList(_tr('tfa.admin.users.detail_paired', 'Paired devices') + ' (' + paired.length + ')', paired, function(d) { return escapeHtml(d.deviceName) + ' <span class="muted">' + escapeHtml(d.appName || '') + '</span>'; }) +
-                                              renderDetailList(_tr('tfa.admin.users.detail_passkeys', 'Passkeys') + ' (' + passkeys.length + ')', passkeys, function(d) { return escapeHtml(d.label || _tr('tfa.admin.users.passkey_default', 'Passkey')) + ' <span class="muted">' + new Date(d.createdAt).toLocaleDateString() + '</span>'; }) +
-                                              renderDetailList(_tr('tfa.admin.users.detail_app_pw', 'App passwords') + ' (' + apps.length + ')', apps, function(d) { return escapeHtml(d.label) + ' <span class="muted">' + new Date(d.createdAt).toLocaleDateString() + '</span>'; }) +
-                                            '</div>';
-                                    }).catch(function() {
-                                        // Re-arm so collapsing and re-expanding
-                                        // retries instead of caching the error.
-                                        content.dataset.loaded = '0';
-                                        content.innerHTML = escapeHtml(_tr('tfa.admin.users.details_failed', 'Failed to load details.'));
-                                    });
-                                }
+                                if (content && content.dataset.loaded === '0') loadUserSummary(uid, content);
                             }
+                        });
+                    });
+                }
+
+                // [v2.5.21] (#156, MilesTEG1) Read the non-sensitive Summary
+                // endpoint, not Export. Export is step-up gated
+                // (ExportWithSecrets), so on any server with StepUpLevel >=
+                // Destructive this plain fetch always came back 403 and every
+                // details row read "Failed to load details".
+                // [#374] Also reads the row again after its phone is removed.
+                function loadUserSummary(uid, content) {
+                    content.dataset.loaded = '1';
+                    content.innerHTML = escapeHtml(_tr('tfa.admin.common.loading', 'Loading…'));
+                    return apiGet('TwoFactorAuth/Users/' + uid + '/Summary').then(function(exp) {
+                        var trusted = (exp.devices && exp.devices.trusted) || [];
+                        var paired = (exp.devices && exp.devices.paired) || [];
+                        var passkeys = (exp.twoFactor && exp.twoFactor.passkeys) || [];
+                        var apps = (exp.twoFactor && exp.twoFactor.appPasswords) || [];
+                        content.innerHTML =
+                            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;">' +
+                              renderDetailList(_tr('tfa.admin.users.detail_trusted', 'Trusted browsers') + ' (' + trusted.length + ')', trusted, function(d) { return escapeHtml(d.deviceName) + ' <span class="muted">' + new Date(d.lastUsedAt).toLocaleDateString() + '</span>'; }) +
+                              renderDetailList(_tr('tfa.admin.users.detail_paired', 'Paired devices') + ' (' + paired.length + ')', paired, function(d) { return escapeHtml(d.deviceName) + ' <span class="muted">' + escapeHtml(d.appName || '') + '</span>'; }) +
+                              renderDetailList(_tr('tfa.admin.users.detail_passkeys', 'Passkeys') + ' (' + passkeys.length + ')', passkeys, function(d) { return escapeHtml(d.label || _tr('tfa.admin.users.passkey_default', 'Passkey')) + ' <span class="muted">' + new Date(d.createdAt).toLocaleDateString() + '</span>'; }) +
+                              renderDetailList(_tr('tfa.admin.users.detail_app_pw', 'App passwords') + ' (' + apps.length + ')', apps, function(d) { return escapeHtml(d.label) + ' <span class="muted">' + new Date(d.createdAt).toLocaleDateString() + '</span>'; }) +
+                              renderRecoveryPhone(uid, typeof exp.phoneMasked === 'string' ? exp.phoneMasked : '') +
+                            '</div>';
+                    }).catch(function() {
+                        // Re-arm so collapsing and re-expanding
+                        // retries instead of caching the error.
+                        content.dataset.loaded = '0';
+                        content.innerHTML = escapeHtml(_tr('tfa.admin.users.details_failed', 'Failed to load details.'));
+                    });
+                }
+
+                // [#374] The verified phone password recovery can text, masked
+                // by the server, with a way to remove it.
+                function renderRecoveryPhone(uid, masked) {
+                    var html = '<div><strong>' + escapeHtml(_tr('tfa.admin.users.detail_phone', 'Recovery phone')) + '</strong>';
+                    if (!masked) return html + '<div class="muted">' + escapeHtml(_tr('tfa.admin.common.none', 'none')) + '</div></div>';
+                    return html + '<div>' + escapeHtml(masked) + '</div>' +
+                        '<button type="button" class="tfa-btn tfa-btn-danger tfa-remove-phone" data-uid="' + escapeHtml(uid) + '" style="margin-top:6px;padding:4px 10px;font-size:12px;">' +
+                        escapeHtml(_tr('tfa.admin.users.remove_phone', 'Remove phone')) + '</button></div>';
+                }
+
+                // Asks first, removes through the step-up helper, then reads the
+                // user's details again.
+                function removeUserPhone(btn) {
+                    var uid = btn.dataset.uid;
+                    if (!uid) return Promise.resolve();
+                    if (!confirm(_tr('tfa.admin.users.confirm_remove_phone', 'Remove this user\'s recovery phone? Password resets will stop sending codes to it.'))) return Promise.resolve();
+                    var content = btn.closest('.tfa-details-content');
+                    btn.disabled = true;
+                    return apiDelete('TwoFactorAuth/Users/' + encodeURIComponent(uid) + '/Phone').then(function() {
+                        if (content) return loadUserSummary(uid, content);
+                    }).catch(function(err) {
+                        btn.disabled = false;
+                        return failureMessage(err).then(function(why) {
+                            alert(_tr('tfa.admin.users.remove_phone_failed', 'The phone could not be removed.') + (why ? '\n' + why : ''));
                         });
                     });
                 }
@@ -954,6 +984,13 @@
                     box.style.display = open ? 'none' : 'block';
                     var n = box.querySelectorAll('div').length;
                     t.textContent = open ? ('+ ' + n + ' ' + _tr('tfa.admin.common.more', 'more')) : ('− ' + _tr('tfa.admin.common.collapse', 'collapse'));
+                });
+                // [#374] Remove phone buttons arrive with the details rows.
+                page.querySelector('#panel-users').addEventListener('click', function(e) {
+                    var t = e.target;
+                    if (!t.classList || !t.classList.contains('tfa-remove-phone') || t.disabled) return;
+                    e.preventDefault();
+                    removeUserPhone(t);
                 });
                 // Original handlers (toggle + email blur) — these were originally
                 // inside renderUsersRow; restored here as inline finishers.
@@ -1253,6 +1290,123 @@
                         return (body && body.message) ? String(body.message) : '';
                     });
                 }
+                // [#374] The second check before a password reset and the SMS
+                // gateway that can carry its code. A cached older admin.html has
+                // none of these boxes: then every saved value stays as it is.
+                var RECOVERY_POLICIES = ['Off', 'WhenAvailable', 'Required'];
+                // A whole number from a box, or fallback when the box is missing
+                // or does not hold one.
+                function intField(selector, fallback) {
+                    var el = page.querySelector(selector);
+                    var n = el ? parseInt(el.value, 10) : NaN;
+                    return isNaN(n) ? fallback : n;
+                }
+                function countOr(value, fallback) {
+                    return typeof value === 'number' ? value : fallback;
+                }
+                function loadRecoveryFields(c) {
+                    var setValue = function(selector, value) { var el = page.querySelector(selector); if (el) el.value = value; };
+                    setValue('#cfgPasswordRecoverySecondChannel', RECOVERY_POLICIES.indexOf(c.PasswordRecoverySecondChannel) >= 0 ? c.PasswordRecoverySecondChannel : 'Off');
+                    setValue('#cfgRecoveryCodeTtlMinutes', countOr(c.RecoveryCodeTtlMinutes, 5));
+                    setValue('#cfgRecoveryResendSeconds', countOr(c.RecoveryResendSeconds, 60));
+                    var enabledEl = page.querySelector('#cfgSmsGatewayEnabled');
+                    if (enabledEl) enabledEl.checked = c.SmsGatewayEnabled === true;
+                    setValue('#cfgSmsGatewayUrl', c.SmsGatewayUrl || '');
+                    setValue('#cfgSmsGatewayMethod', c.SmsGatewayMethod === 'GET' ? 'GET' : 'POST');
+                    setValue('#cfgSmsGatewayContentType', c.SmsGatewayContentType || 'application/json');
+                    // Values come back as "Name: (saved)" and go back the same
+                    // way; the server keeps the stored value behind each marker.
+                    setValue('#cfgSmsGatewayHeaders', (c.SmsGatewayHeaders || []).join('\n'));
+                    setValue('#cfgSmsGatewayBodyTemplate', c.SmsGatewayBodyTemplate || '');
+                    setValue('#cfgSmsMessageTemplate', c.SmsMessageTemplate || '');
+                    setValue('#cfgSmsPerPhonePerDay', countOr(c.SmsPerPhonePerDay, 5));
+                    setValue('#cfgSmsGlobalPerDay', countOr(c.SmsGlobalPerDay, 100));
+                    setValue('#cfgSmsPerResetToken', countOr(c.SmsPerResetToken, 3));
+                    showSmsSaveError('');
+                    syncSmsGetWarning();
+                }
+                // Save Settings writes all of it; Send test SMS only the gateway.
+                function applyRecoveryFields(c) {
+                    var policyEl = page.querySelector('#cfgPasswordRecoverySecondChannel');
+                    if (policyEl && RECOVERY_POLICIES.indexOf(policyEl.value) >= 0) c.PasswordRecoverySecondChannel = policyEl.value;
+                    c.RecoveryCodeTtlMinutes = Math.max(1, Math.min(30, intField('#cfgRecoveryCodeTtlMinutes', countOr(c.RecoveryCodeTtlMinutes, 5))));
+                    c.RecoveryResendSeconds = Math.max(1, Math.min(1800, intField('#cfgRecoveryResendSeconds', countOr(c.RecoveryResendSeconds, 60))));
+                    applySmsFields(c);
+                }
+                function applySmsFields(c) {
+                    var enabledEl = page.querySelector('#cfgSmsGatewayEnabled');
+                    if (!enabledEl) return;
+                    c.SmsGatewayEnabled = enabledEl.checked;
+                    c.SmsGatewayUrl = page.querySelector('#cfgSmsGatewayUrl').value.trim();
+                    c.SmsGatewayMethod = page.querySelector('#cfgSmsGatewayMethod').value === 'GET' ? 'GET' : 'POST';
+                    c.SmsGatewayContentType = page.querySelector('#cfgSmsGatewayContentType').value.trim();
+                    c.SmsGatewayHeaders = page.querySelector('#cfgSmsGatewayHeaders').value
+                        .split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+                    c.SmsGatewayBodyTemplate = page.querySelector('#cfgSmsGatewayBodyTemplate').value.trim();
+                    c.SmsMessageTemplate = page.querySelector('#cfgSmsMessageTemplate').value.trim();
+                    c.SmsPerPhonePerDay = Math.max(0, intField('#cfgSmsPerPhonePerDay', countOr(c.SmsPerPhonePerDay, 5)));
+                    c.SmsGlobalPerDay = Math.max(0, intField('#cfgSmsGlobalPerDay', countOr(c.SmsGlobalPerDay, 100)));
+                    c.SmsPerResetToken = Math.max(0, intField('#cfgSmsPerResetToken', countOr(c.SmsPerResetToken, 3)));
+                    // The gateway address passes the same private-target rule as
+                    // the notification channels, so a test uses the box on screen.
+                    var privateEl = page.querySelector('#cfgAllowPrivateNotifTargets');
+                    if (privateEl) c.AllowPrivateNotificationTargets = privateEl.checked;
+                }
+                function syncSmsGetWarning() {
+                    var methodEl = page.querySelector('#cfgSmsGatewayMethod');
+                    var warning = page.querySelector('#smsGetWarning');
+                    if (methodEl && warning) warning.style.display = methodEl.value === 'GET' ? '' : 'none';
+                }
+                function showSmsSaveError(text) {
+                    var box = page.querySelector('#smsSaveError');
+                    if (!box) return;
+                    box.textContent = text;
+                    box.style.display = text ? '' : 'none';
+                }
+                // A save refused over the SMS headers: the reason goes next to
+                // the SMS settings, in the admin's language. Resolves with that
+                // text, or with '' for any other answer.
+                function smsSaveErrorText(r) {
+                    if (!r || r.status !== 400 || typeof r.clone !== 'function' || proxyError(r)) return Promise.resolve('');
+                    return r.clone().json().catch(function() { return null; }).then(function(body) {
+                        var message = body && typeof body.message === 'string' ? body.message : '';
+                        var text = '';
+                        if (message === 'SMS gateway header names must be unique.') {
+                            text = _tr('tfa.admin.settings.sms_headers_unique', 'Two SMS gateway headers have the same name. Keep one line per header name, then save again.');
+                        } else if (message === 'The SMS gateway address changed. Enter the header values again.') {
+                            text = _tr('tfa.admin.settings.sms_headers_reenter', 'The SMS gateway address changed, so its saved header values cannot follow. Type each header value again, or remove those headers, then save again.');
+                        }
+                        showSmsSaveError(text);
+                        return text;
+                    });
+                }
+                // What a Send test SMS answer means. Only the gateway's own HTTP
+                // status is shown next to a reason in the admin's language;
+                // the server's text and the message never are.
+                function smsTestText(r, b) {
+                    var replaced = proxyError(r);
+                    if (replaced) return replaced;
+                    b = b || {};
+                    var gateway = typeof b.statusCode === 'number' ? ' (HTTP ' + b.statusCode + ')' : '';
+                    if (r.ok && b.sent === true) return _tr('tfa.admin.settings.sms_test_sent', 'The gateway accepted the test message.') + gateway;
+                    if (r.status === 502 && b.error === 'Gateway rejected the request.') {
+                        return _tr('tfa.admin.settings.sms_test_rejected', 'The gateway refused the request.') + gateway;
+                    }
+                    if (r.status === 502 && b.error === 'Gateway unavailable or timed out.') {
+                        return _tr('tfa.admin.settings.sms_test_unreachable', 'The gateway could not be reached or did not answer within 10 seconds.');
+                    }
+                    if (r.status === 502 && b.error === 'Check the SMS gateway settings.') {
+                        return _tr('tfa.admin.settings.sms_test_settings', 'These settings cannot send a message. Check the address (and whether private addresses are allowed), the method, the content type, the templates and the headers.');
+                    }
+                    if (r.status === 400) return _tr('tfa.admin.settings.sms_test_need_phone', 'Enter the phone number in international format, like +14155550123.');
+                    if (r.status === 429) return _tr('tfa.admin.settings.sms_test_limit', 'An SMS limit is reached. Try again later.');
+                    if (r.status === 503) return _tr('tfa.admin.settings.sms_test_off', 'The SMS gateway is off. Turn it on, then send the test again.');
+                    if (r.status === 403) return _tr('tfa.admin.common.error', 'An error occurred. Check that step-up is satisfied.');
+                    // A 502 is the gateway's answer: its status, if it gave one.
+                    // Anything else is the plugin's own.
+                    return _tr('tfa.admin.settings.sms_test_failed', 'The test message was not sent.')
+                        + (r.status === 502 ? gateway : ' (HTTP ' + r.status + ')');
+                }
                 // v1.4: notification test — auto-save the form first because users
                 // get confused when the test button uses last-saved settings
                 // instead of what they just typed in.
@@ -1394,6 +1548,8 @@
                         // [v2.5.12] (#80) hide-built-in-forgot sub-option (default on).
                         var hideFp = page.querySelector('#cfgHideBuiltInForgotPassword');
                         if (hideFp) hideFp.checked = c.HideBuiltInForgotPassword !== false;
+                        // [#374] The second check and the SMS gateway.
+                        loadRecoveryFields(c);
                         // [v2.5.16] (#79) place injected login links below Quick Connect (opt-in).
                         var lbqc = page.querySelector('#cfgLoginLinksBelowQuickConnect');
                         if (lbqc) lbqc.checked = c.LoginLinksBelowQuickConnect === true;
@@ -1592,10 +1748,56 @@
                         else { out.textContent = '✗ ' + sendFailed; }
                     });
                 });
+                // [#374] The server sends the test with the saved settings, so the
+                // SMS boxes are saved first, as for the other tests.
+                page.querySelector('#btnTestSms').addEventListener('click', function() {
+                    var out = page.querySelector('#smsTestResult');
+                    var phone = String(page.querySelector('#cfgSmsTestPhone').value || '').replace(/[\s().-]/g, '');
+                    if (!/^[+][1-9][0-9]{1,14}$/.test(phone)) {
+                        out.style.color = '#f44336';
+                        out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_need_phone', 'Enter the phone number in international format, like +14155550123.');
+                        return;
+                    }
+                    out.style.color = '#888'; out.textContent = _tr('tfa.admin.settings.saving_sending', 'Saving + sending…');
+                    showSmsSaveError('');
+                    ApiClient.getPluginConfiguration(pluginId).then(function(c) {
+                        applySmsFields(c);
+                        return savePluginConfig(c);
+                    }).then(function(r) {
+                        if (!r.ok) return Promise.reject(r);
+                        return stepUpFetch('TwoFactorAuth/Sms/Test', {
+                            method: 'POST',
+                            headers: getHeaders(),
+                            body: JSON.stringify({ Phone: phone }),
+                        }).then(function(t) {
+                            return t.clone().json().catch(function() { return null; }).then(function(b) {
+                                var sent = t.ok && !!b && b.sent === true;
+                                out.style.color = sent ? '#4caf50' : '#f44336';
+                                out.textContent = (sent ? '✓ ' : '✗ ') + smsTestText(t, b);
+                            });
+                        }, function() {
+                            out.style.color = '#f44336';
+                            out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_failed', 'The test message was not sent.');
+                        });
+                    }).catch(function(r) {
+                        // The save was refused: nothing was tested.
+                        return smsSaveErrorText(r).then(function(known) {
+                            return known || failureMessage(r).then(function(why) {
+                                return _tr('tfa.admin.common.save_failed', 'Save failed') + (why ? ': ' + why : '');
+                            });
+                        }).then(function(text) {
+                            out.style.color = '#f44336';
+                            out.textContent = '✗ ' + text;
+                        });
+                    });
+                });
+                var smsMethodEl = page.querySelector('#cfgSmsGatewayMethod');
+                if (smsMethodEl) smsMethodEl.addEventListener('change', syncSmsGetWarning);
                 page.querySelector('#btnSaveSettings').addEventListener('click', function() {
                     // [#345] A refusal shown by an earlier Save goes away now.
                     var refusalBox = page.querySelector('#saveRefusal');
                     if (refusalBox) { refusalBox.textContent = ''; refusalBox.style.display = 'none'; }
+                    showSmsSaveError('');
                     ApiClient.getPluginConfiguration(pluginId).then(function(c) {
                         c.Enabled = page.querySelector('#cfgEnabled').checked;
                         // v2.4: write EnforcementScope + keep legacy RequireForAllUsers
@@ -1647,6 +1849,8 @@
                         if (page.querySelector('#cfgHideBuiltInForgotPassword')) {
                             c.HideBuiltInForgotPassword = page.querySelector('#cfgHideBuiltInForgotPassword').checked;
                         }
+                        // [#374] The second check and the SMS gateway.
+                        applyRecoveryFields(c);
                         // [v2.5.16] (#79) links-below-Quick-Connect opt-in.
                         if (page.querySelector('#cfgLoginLinksBelowQuickConnect')) {
                             c.LoginLinksBelowQuickConnect = page.querySelector('#cfgLoginLinksBelowQuickConnect').checked;
@@ -1779,11 +1983,14 @@
                                     refusalBox.style.display = '';
                                     return false;
                                 }
-                                var s = page.querySelector('#saveStatus');
-                                s.style.color = '#f44336';
-                                s.textContent = '✗ ' + (refusal || proxyError(r) || (_tr('tfa.admin.settings.save_failed', 'Save failed (HTTP ') + r.status + ')'));
-                                setTimeout(function() { s.style.color = ''; s.textContent = ''; }, 5000);
-                                return false;
+                                // [#374] Or the SMS headers, shown next to them too.
+                                return smsSaveErrorText(r).then(function(smsRefusal) {
+                                    var s = page.querySelector('#saveStatus');
+                                    s.style.color = '#f44336';
+                                    s.textContent = '✗ ' + (refusal || smsRefusal || proxyError(r) || (_tr('tfa.admin.settings.save_failed', 'Save failed (HTTP ') + r.status + ')'));
+                                    setTimeout(function() { s.style.color = ''; s.textContent = ''; }, 5000);
+                                    return false;
+                                });
                             });
                         });
                     }).then(function(saved) {
@@ -1881,10 +2088,19 @@
                             resultEl.innerHTML = '<span style="color:#d9534f">' + escapeHtml(_tr('tfa.admin.import_failed', 'Failed:')) + ' ' + escapeHtml(data.message || proxyError(resp) || _tr('tfa.admin.common.unknown_error', 'unknown error')) + '</span>';
                             return;
                         }
-                        const warnings = data.warnings || [];
+                        // [#374] A shareable import always leaves the SMS gateway
+                        // off; that warning reads in the admin's language, others
+                        // as the server wrote them.
+                        const warnings = (Array.isArray(data.warnings) ? data.warnings : []).map(w => w === 'SMS gateway disabled. Review its address and credentials before enabling it.'
+                            ? _tr('tfa.admin.import_sms_disabled', 'SMS gateway disabled. Review its address and credentials before enabling it.')
+                            : String(w));
                         resultEl.innerHTML = '<span style="color:#5cb85c">' + escapeHtml(_tr('tfa.admin.import_applied', 'Import applied.')) + '</span>' +
                             (warnings.length > 0 ? '<ul style="margin:6px 0;padding-left:18px;color:#f0ad4e;">' +
                                 warnings.map(w => '<li>' + escapeHtml(w) + '</li>').join('') + '</ul>' : '');
+                        // The form still shows the settings from before the
+                        // import: a Save now would write them back, the SMS
+                        // gateway switch included.
+                        loadSettings();
                     } catch (e) { resultEl.innerHTML = '<span style="color:#d9534f">' + escapeHtml(_tr('tfa.admin.import_network_error', 'Network error:')) + ' ' + escapeHtml(e.message) + '</span>'; }
                 });
 

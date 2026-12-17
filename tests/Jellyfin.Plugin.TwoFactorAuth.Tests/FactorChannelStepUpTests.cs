@@ -62,7 +62,9 @@ public class FactorChannelStepUpTests
     [Theory]
     [InlineData("mutateWithStepUp('POST', 'TwoFactorAuth/Email'")]
     [InlineData("mutateWithStepUp('POST', 'TwoFactorAuth/Telegram/Link'")]
-    [InlineData("mutateWithStepUpUrl('DELETE', 'TwoFactorAuth/Telegram'")]
+    [InlineData("mutateWithStepUp('POST', 'TwoFactorAuth/Telegram/Unlink'")]
+    [InlineData("mutateWithStepUp('POST', 'TwoFactorAuth/Phone/Link'")]
+    [InlineData("mutateWithStepUp('POST', 'TwoFactorAuth/Phone/Remove'")]
     public void The_setup_page_offers_the_step_up_prompt(string call)
     {
         var page = ResourceReader.ReadEmbeddedText("Jellyfin.Plugin.TwoFactorAuth.Pages.setup.html");
