@@ -720,6 +720,46 @@ test('the test keeps the saved private-address setting, and a different box on s
     assert.equal(p.el('#smsTestResult').textContent, '✓ ' + pt[S + 'sms_test_sent'] + ' (HTTP 202)');
 });
 
+test('a private-address switch saved elsewhere while the step-up prompt is open stops the test after the proof', async () => {
+    const p = adminPage({config: SMS_CONFIG, language: 'pt', routes: {[`POST ${CONFIG}`]: [{status: 403, body: PROOF_REQUIRED}]}});
+    await p.openSettings();
+    p.el('#cfgSmsTestPhone').value = '+14155550123';
+    p.el(BOXES.headers).value = 'X-Example: sample';
+    await p.click('#btnTestSms');
+    assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true);
+    // The box matched the first read; another tab saves the switch on
+    // before the proof.
+    p.stored.AllowPrivateNotificationTargets = true;
+    await p.proveStepUp();
+    assert.deepEqual(p.paths(), [`POST ${CONFIG}`, `POST ${VERIFY}`], 'nothing is saved again or tested');
+    assert.equal(p.stored.AllowPrivateNotificationTargets, true, 'the switch stays as saved');
+    assert.equal(p.el('#smsTestResult').textContent, '✗ ' + pt[S + 'sms_test_private_unsaved']);
+    assert.equal(p.el(BOXES.headers).value, 'X-Example: sample', 'nothing was saved, so the typed lines stay');
+    assert.deepEqual(lockOf(p), OPEN);
+});
+
+test('the hardening save carries the step-up window as the number saved, and nothing of the configuration', async () => {
+    const p = adminPage({config: {...SMS_CONFIG, StepUpWindowSeconds: 600}});
+    await p.openSettings();
+    p.el(BOXES.headers).value = 'X-Example: sample';
+    await p.click('#btnSaveSettings');
+    const hardening = p.calls('POST', 'TwoFactorAuth/Admin/HardeningConfig');
+    assert.equal(hardening.length, 1);
+    assert.deepEqual(Object.keys(hardening[0].body).sort(),
+        ['AllowIndefiniteTrust', 'RequireTwoFactorToDisable', 'StepUpLevel', 'StepUpWindowSeconds']);
+    assert.equal(hardening[0].body.StepUpWindowSeconds, 600);
+    assert(!JSON.stringify(hardening[0].body).includes('sample'), 'no typed header value rides along');
+});
+
+test('when the read after a save fails, a header value with colons of its own still becomes its marker', async () => {
+    const p = adminPage({config: SMS_CONFIG, readFails: [3]});
+    await p.openSettings();
+    p.el(BOXES.headers).value = 'X-Test: :a\nX-Url: https://example.test:8443/path\n : blank\nBare\nEmpty:';
+    await p.click('#btnSaveSettings');
+    assert.equal(p.reads.config, 3);
+    assert.equal(p.el(BOXES.headers).value, 'X-Test: (saved)\nX-Url: (saved)');
+});
+
 test('a cached admin page without the recovery and SMS boxes still loads, and Save keeps their saved values', async () => {
     const config = {...SMS_CONFIG, PasswordRecoverySecondChannel: 'Required', SmsGatewayHeaders: ['Authorization: (saved)']};
     const p = adminPage({config, missing: NEW_IDS});

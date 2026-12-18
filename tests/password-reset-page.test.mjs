@@ -1,13 +1,16 @@
 // Run with Node.js 18+: node --test tests/password-reset-page.test.mjs
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {test} from 'node:test';
+import {afterEach, test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 // [#318] Runs the reset page's own script against a stub DOM, fetch and
 // tfa-i18n, with the French bundle arriving when the test says so.
 // [#374] The fetch stub answers each PasswordReset action from its own queue,
-// and a fake clock drives the resend waits.
+// and a fake clock drives the resend waits. Each action has one route and
+// one verb, as the controller declares them, and a POST carries JSON: any
+// other call fails the test, even one the page catches and words as a
+// network error.
 const pages = new URL('../src/Jellyfin.Plugin.TwoFactorAuth/Pages/', import.meta.url);
 const html = readFileSync(new URL('password-reset.html', pages), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -24,6 +27,12 @@ const EXPIRED = {valid: false, secondChannelRequired: false, sms: false, telegra
 const PROOF = 'opaque-completion-proof';
 
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+// Calls that matched no route, verb and body type, or found no answer left.
+const strays = [];
+afterEach(() => {
+    assert.deepEqual(strays.splice(0), [], 'every call goes to its route with its verb');
+});
 
 function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=fr'} = {}) {
     const elements = new Map();
@@ -44,6 +53,13 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
     // 'network' for a request that never gets an answer.
     const queues = {Validate: [...validate]};
     for (const [action, list] of Object.entries(answers)) queues[action] = [...list];
+    // The token as the page reads it from the link.
+    const found = /[?&]token=([^&]+)/.exec(search);
+    const token = found ? decodeURIComponent(found[1].replace(/\+/g, ' ')) : '';
+    const routes = new Map([
+        [`GET ${ROUTE}Validate?token=${encodeURIComponent(token)}`, 'Validate'],
+        ...['SendSms', 'SendTelegram', 'Verify', 'Complete'].map(action => [`POST ${ROUTE}${action}`, action]),
+    ]);
     const requests = [];
     const respond = answer => {
         if (answer === 'network') return Promise.reject(new TypeError('Failed to fetch'));
@@ -73,10 +89,19 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
         },
         document: {getElementById: el},
         fetch: (url, init = {}) => {
-            const action = /PasswordReset\/(\w+)/.exec(url)[1];
-            requests.push({action, url, method: init.method || 'GET', body: init.body === undefined ? undefined : JSON.parse(init.body)});
+            const method = init.method || 'GET';
+            const call = `${method} ${url}`;
+            const action = routes.get(call);
+            if (!action || (method === 'POST' && (init.headers || {})['Content-Type'] !== 'application/json')) {
+                strays.push(call);
+                throw new Error(`unexpected call ${call}`);
+            }
+            requests.push({action, url, method, body: init.body === undefined ? undefined : JSON.parse(init.body)});
             const queue = queues[action];
-            if (!queue || !queue.length) throw new Error(`unexpected request ${action}`);
+            if (!queue || !queue.length) {
+                strays.push(`${call} (no answer left)`);
+                throw new Error(`unexpected request ${action}`);
+            }
             return respond(queue.shift());
         },
         Date: {now: () => now},
