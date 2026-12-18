@@ -68,18 +68,14 @@
          use stops the Jellyfin 12 restore at NU1902 or NU1903 under
          TreatWarningsAsErrors. -->
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
-    <PackageReference Include="Fido2" Version="4.3.1" />
-    <!-- Fido2 4.3.1 only asks for System.Formats.Cbor 9.0.0, which carries
-         CVE-2026-118747 (GHSA-vmv3-wvjp-wqpj, fixed in 9.0.24 and 10.0.15).
-         This reference raises it to the patched 9.0.x for both builds. The
-         10.11 zip ships this DLL (NET9_ONLY_ASSEMBLIES in build.sh). On net10
-         the ASP.NET Core shared framework's System.Formats.Cbor (assembly
-         10.0.0.0) wins over this 9.0.x one, so the Jellyfin 12 zip still
-         ships none and uses the host's copy; the reference there only keeps
-         the restore off the vulnerable package, which NuGet audits as a
-         transitive on net10 and fails at NU1902 under TreatWarningsAsErrors. -->
+    <PackageReference Include="Fido2" Version="4.3.3" />
+    <!-- Fido2 4.3.3 now requires System.Formats.Cbor 9.0.24 itself. Keep
+         the direct reference from #357 so servicing updates can reach the
+         10.11 zip independently of Fido2 (CVE-2026-118747). On Jellyfin 12
+         Cbor belongs to the ASP.NET Core runtime the server runs on, so the
+         plugin uses that copy and this reference does not update it. -->
     <PackageReference Include="System.Formats.Cbor" Version="9.0.24" />
-    <PackageReference Include="MaxMind.Db" Version="5.2.0" />
+    <PackageReference Include="MaxMind.Db" Version="5.3.0" />
     <!-- QuestPDF was held at 2026.5.0 after 2026.6.0 produced an invalid
          recovery-codes PDF ("Failed to load PDF document"; Dependabot #77 was
          closed for it). 2026.9.1 was checked live before moving past that pin:
@@ -102,7 +98,7 @@
          DLLs with the build.sh list and sign in through OIDC on a live server. -->
     <PackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.23.0" />
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.23.0" />
-    <PackageReference Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="10.0.403">
+    <PackageReference Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="11.0.100">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>

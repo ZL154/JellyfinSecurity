@@ -35,20 +35,20 @@
       },
       "Fido2": {
         "type": "Transitive",
-        "resolved": "4.3.1",
-        "contentHash": "maWrkMwX1YUfKF9lsNRT3fVW6QaTjsTLYi7vN01wYGj3hE8jQsbeC0iQAbKMc8etVLAQg7Ui3S8wiaOe/mWJLA==",
+        "resolved": "4.3.3",
+        "contentHash": "++G8ohXlhp9AH49FXIvYqziXUAEpuCtT+z5HBevX6+Pl6sYz9zfDHGTgvne6t3UEhM0hudesgMudyNG7RlpaEA==",
         "dependencies": {
-          "Fido2.Models": "4.3.1",
+          "Fido2.Models": "4.3.3",
           "Microsoft.Extensions.Http": "9.0.0",
           "Microsoft.IdentityModel.JsonWebTokens": "8.2.0",
           "NSec.Cryptography": "25.4.0",
-          "System.Formats.Cbor": "9.0.0"
+          "System.Formats.Cbor": "9.0.24"
         }
       },
       "Fido2.Models": {
         "type": "Transitive",
-        "resolved": "4.3.1",
-        "contentHash": "dshL6l+3yTE3H0XLhzBfUNSC8h2y92ud4ezdgwYg/GJWjKF7m1gosZVuCCz4IYxOlARg2O+w0I+ZKSYrgmSl5w==",
+        "resolved": "4.3.3",
+        "contentHash": "G/Q8MYgptOwMrbWgDoGsy90u3J5GTdNAHub8aZRg/mQrUETzB5CqFzstGdTXE9UhL0qD6sRynOoPUnqCwKRnMw==",
         "dependencies": {
           "Microsoft.Bcl.Memory": "9.0.14"
         }
@@ -187,8 +187,8 @@
       },
       "MaxMind.Db": {
         "type": "Transitive",
-        "resolved": "5.2.0",
-        "contentHash": "UJ6zwjzV8YZ4YbELCUsK+9lEut5Ea6ks3p8CXEK9hQm8GxhJYrKsVxXcVvZsJ2Nzij1e89dXYrqUH7MCoWdhqg=="
+        "resolved": "5.3.0",
+        "contentHash": "+T6h+SliYmKaRSg/PZnbQkQpLgIkEakok1qpWZZcA7Muy/I7apjPVuw9wvEhydEzLzASR/ieigSi4Q6UlMQeYQ=="
       },
       "Microsoft.Bcl.Cryptography": {
         "type": "Transitive",
@@ -543,12 +543,12 @@
       "jellyfin.plugin.twofactorauth": {
         "type": "Project",
         "dependencies": {
-          "Fido2": "[4.3.1, )",
+          "Fido2": "[4.3.3, )",
           "IdentityModel.OidcClient": "[6.0.0, )",
           "Jellyfin.Controller": "[10.11.9, )",
           "Jellyfin.Model": "[10.11.9, )",
           "MailKit": "[4.18.2, )",
-          "MaxMind.Db": "[5.2.0, )",
+          "MaxMind.Db": "[5.3.0, )",
           "Microsoft.IdentityModel.Tokens": "[8.23.0, )",
           "Otp.NET": "[1.4.1, )",
           "QRCoder": "[1.8.1, )",
