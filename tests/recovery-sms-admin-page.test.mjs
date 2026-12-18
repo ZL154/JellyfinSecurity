@@ -522,34 +522,179 @@ test('a save that carried no typed header value reads nothing back', async () =>
     assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Account: (saved)');
 });
 
-test('a header box edited while the save or its read-back is on its way keeps the edit', async () => {
-    let p;
-    const edit = () => { p.el(BOXES.headers).value = 'X-Example: newer'; };
-    // Edited before the save answered: nothing is masked or read back.
-    p = adminPage({config: SMS_CONFIG, routes: {[`POST ${CONFIG}`]: () => { edit(); return {status: 200}; }}});
+// [#374] Whether the SMS header box and the two buttons that save it are
+// held, as they are while a save started by either button is on its way.
+const lockOf = p => ({
+    box: p.el(BOXES.headers).readOnly === true,
+    save: p.el('#btnSaveSettings').disabled === true,
+    test: p.el('#btnTestSms').disabled === true,
+});
+const LOCKED = {box: true, save: true, test: true};
+const OPEN = {box: false, save: false, test: false};
+const ACCEPTED = {status: 200, body: {sent: true, statusCode: 202}};
+
+for (const button of ['#btnSaveSettings', '#btnTestSms']) {
+    test(`while a save from ${button} is on its way, its step-up prompt included, the header box is read-only and both buttons are off`, async () => {
+        // What the box and the buttons were at each read and request after
+        // the click.
+        const seen = [];
+        let saves = 0;
+        let p;
+        p = adminPage({config: SMS_CONFIG, onRead: count => { if (count > 1) seen.push(['READ', lockOf(p)]); }, routes: {
+            [`POST ${CONFIG}`]: () => {
+                seen.push(['POST', lockOf(p)]);
+                return ++saves === 1 ? {status: 403, body: PROOF_REQUIRED} : {status: 200};
+            },
+            [`POST ${SMS_TEST}`]: () => { seen.push(['TEST', lockOf(p)]); return ACCEPTED; },
+        }});
+        await p.openSettings();
+        assert.deepEqual(lockOf(p), OPEN);
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el(BOXES.headers).value = 'Authorization: (saved)\nX-Example: sample';
+        await p.click(button);
+        assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true, 'the step-up prompt is open');
+        assert.deepEqual(lockOf(p), LOCKED, 'held while the prompt is open');
+        // A click on either button starts nothing meanwhile.
+        const before = p.paths().length;
+        await p.click('#btnSaveSettings');
+        await p.click('#btnTestSms');
+        assert.equal(p.paths().length, before, 'no second save starts');
+        await p.proveStepUp();
+        // Save: its read, the refused POST, the prompt's read, the replay
+        // and the read back. The test also reads again after the proof and
+        // then sends the message.
+        assert.deepEqual(seen.map(([what]) => what), button === '#btnTestSms'
+            ? ['READ', 'POST', 'READ', 'READ', 'POST', 'READ', 'TEST']
+            : ['READ', 'POST', 'READ', 'POST', 'READ']);
+        for (const [what, lock] of seen) assert.deepEqual(lock, LOCKED, `held at ${what}`);
+        assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Example: (saved)');
+        assert.deepEqual(lockOf(p), OPEN, 'the box and the buttons come back once the save is over');
+    });
+
+    test(`once a save from ${button} is accepted the box holds only the markers of what it sent, so no typed value follows the gateway elsewhere`, async () => {
+        let saves = 0;
+        let p;
+        p = adminPage({config: SMS_CONFIG, language: 'pt', routes: {
+            [`POST ${CONFIG}`]: (body, server) => {
+                // The box changes under the first save. The admin cannot type
+                // into it then; this stands for any other script writing it.
+                if (++saves === 1) p.el(BOXES.headers).value += '\nX-New: extra';
+                return headerRule(body, server);
+            },
+            [`POST ${SMS_TEST}`]: [ACCEPTED],
+        }});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el(BOXES.headers).value = 'X-Test: dummy:only';
+        await p.click(button);
+        assert.deepEqual(p.calls('POST', CONFIG)[0].body.SmsGatewayHeaders, ['X-Test: dummy:only']);
+        assert.equal(p.el(BOXES.headers).value, 'X-Test: (saved)', 'the marker of the line it sent, whatever the box showed');
+        assert(!p.globalText().includes('dummy:only'), 'and no global keeps the value');
+        // The gateway moves to another origin. The saved value cannot follow
+        // it there, and the page holds no typed copy to send along.
+        p.el(BOXES.url).value = 'https://other.example.test/path';
+        await p.click('#btnTestSms');
+        const later = p.calls('POST', CONFIG).at(-1).body;
+        assert.deepEqual(later.SmsGatewayHeaders, ['X-Test: (saved)']);
+        assert(!JSON.stringify(later).includes('dummy:only'));
+        assert.equal(p.stored.SmsGatewayUrl, SMS_CONFIG.SmsGatewayUrl, 'the server keeps the old address');
+        assert.equal(p.el('#smsSaveError').textContent, pt[S + 'sms_headers_reenter']);
+        assert.equal(p.calls('POST', SMS_TEST).length, button === '#btnTestSms' ? 1 : 0, 'nothing is tested with the refused address');
+    });
+
+    test(`a save from ${button} that is refused, fails or loses its prompt gives the box back with the typed lines, editable`, async () => {
+        const typed = 'Authorization: (saved)\nX-Example: sample';
+        const endings = [
+            ['refused', {[`POST ${CONFIG}`]: [{status: 400, body: {message: DUPLICATE}}]}, en[S + 'sms_headers_unique']],
+            ['failed', {[`POST ${CONFIG}`]: () => { throw new TypeError('Failed to fetch'); }}, en['tfa.admin.common.save_failed'] + ': Failed to fetch'],
+            ['cancelled', {[`POST ${CONFIG}`]: [{status: 403, body: PROOF_REQUIRED}]}, null],
+        ];
+        for (const [ending, routes, text] of endings) {
+            const p = adminPage({config: SMS_CONFIG, routes});
+            await p.openSettings();
+            p.el('#cfgSmsTestPhone').value = '+14155550123';
+            p.el(BOXES.headers).value = typed;
+            await p.click(button);
+            if (ending === 'cancelled') {
+                assert.deepEqual(lockOf(p), LOCKED, 'held while the prompt is open');
+                await p.click('#tfa-stepup-cancel');
+            }
+            assert.equal(p.el(BOXES.headers).value, typed, `${ending}: the server kept nothing, so the typed lines stay`);
+            assert.deepEqual(lockOf(p), OPEN, `${ending}: the box and the buttons come back`);
+            assert.equal(p.calls('POST', SMS_TEST).length, 0, ending);
+            const status = p.el(button === '#btnTestSms' ? '#smsTestResult' : '#saveStatus').textContent;
+            if (text) assert.equal(status, '✗ ' + text, ending);
+            else assert(status.startsWith('✗ '), `${ending}: ${status}`);
+        }
+    });
+
+    test(`when the read after a save from ${button} fails, the box keeps the markers made for what it sent`, async () => {
+        const p = adminPage({config: SMS_CONFIG, readFails: [3], routes: {[`POST ${SMS_TEST}`]: [ACCEPTED]}});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el(BOXES.headers).value = 'Authorization: (saved)\n X-Example : sample \nBroken\nX-Empty:';
+        await p.click(button);
+        assert.equal(p.reads.config, 3);
+        assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Example: (saved)');
+        assert.deepEqual(lockOf(p), OPEN);
+        if (button === '#btnTestSms') assert.equal(p.el('#smsTestResult').textContent, '✓ ' + en[S + 'sms_test_sent'] + ' (HTTP 202)');
+        else assert.equal(p.el('#saveStatus').textContent, '✓ Saved');
+    });
+
+    test(`an edit made once a save from ${button} is over is a new one: it stays typed until the next save`, async () => {
+        const p = adminPage({config: SMS_CONFIG, routes: {[`POST ${SMS_TEST}`]: [ACCEPTED]}});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el(BOXES.headers).value = 'X-Example: sample';
+        await p.click(button);
+        assert.equal(p.el(BOXES.headers).value, 'X-Example: (saved)');
+        p.el(BOXES.headers).value = 'X-Example: newer';
+        // Whatever the page still has scheduled leaves the edit alone.
+        for (const timer of p.timers.filter(t => !t.cleared)) timer.fn();
+        await settle();
+        assert.equal(p.el(BOXES.headers).value, 'X-Example: newer');
+        await p.click('#btnSaveSettings');
+        assert.deepEqual(p.calls('POST', CONFIG).at(-1).body.SmsGatewayHeaders, ['X-Example: newer']);
+        assert.equal(p.el(BOXES.headers).value, 'X-Example: (saved)');
+    });
+}
+
+test('a test that stops because the private-address switch differs gives the box and the buttons back', async () => {
+    const p = adminPage({config: {...SMS_CONFIG, AllowPrivateNotificationTargets: true}});
     await p.openSettings();
+    p.stored.AllowPrivateNotificationTargets = false;
+    p.el('#cfgSmsTestPhone').value = '+14155550123';
     p.el(BOXES.headers).value = 'X-Example: sample';
-    await p.click('#btnSaveSettings');
-    assert.equal(p.el(BOXES.headers).value, 'X-Example: newer');
-    assert.equal(p.reads.config, 2);
-    // Edited while the saved headers were being read back: the read does
-    // not overwrite the edit.
-    p = adminPage({config: SMS_CONFIG, onRead: count => { if (count === 3) edit(); }});
-    await p.openSettings();
-    p.el(BOXES.headers).value = 'X-Example: sample';
-    await p.click('#btnSaveSettings');
-    assert.equal(p.reads.config, 3);
-    assert.equal(p.el(BOXES.headers).value, 'X-Example: newer');
+    await p.click('#btnTestSms');
+    assert.deepEqual(p.paths(), []);
+    assert.equal(p.el('#smsTestResult').textContent, '✗ ' + en[S + 'sms_test_private_unsaved']);
+    assert.equal(p.el(BOXES.headers).value, 'X-Example: sample');
+    assert.deepEqual(lockOf(p), OPEN);
 });
 
-test('when the read after a save fails, the box hides the typed values the way the server does', async () => {
-    const p = adminPage({config: SMS_CONFIG, readFails: [3]});
+test('a Save whose hardening request gets no answer says the settings went through and gives the box and the buttons back', async () => {
+    const p = adminPage({config: SMS_CONFIG, language: 'en', routes: {
+        'POST TwoFactorAuth/Admin/HardeningConfig': () => { throw new TypeError('Failed to fetch'); },
+    }});
     await p.openSettings();
-    p.el(BOXES.headers).value = 'Authorization: (saved)\n X-Example : sample \nBroken\nX-Empty:';
+    p.el(BOXES.headers).value = 'X-Example: sample';
+    await p.click('#btnSaveSettings');
+    assert.equal(p.calls('POST', 'TwoFactorAuth/Admin/HardeningConfig').length, 1);
+    assert.equal(p.el('#saveStatus').textContent, '✓ ' + en[S + 'saved_with_hardening_error']);
+    assert.equal(p.el(BOXES.headers).value, 'X-Example: (saved)');
+    assert.deepEqual(lockOf(p), OPEN);
+});
+
+test('the read after a save replaces the markers only while the box still shows them', async () => {
+    let p;
+    // The settings load again while the read is on its way, as opening the
+    // tab once more does.
+    p = adminPage({config: SMS_CONFIG, onRead: count => { if (count === 3) p.el(BOXES.headers).value = 'X-Other: (saved)'; }});
+    await p.openSettings();
+    p.el(BOXES.headers).value = 'X-Example: sample';
     await p.click('#btnSaveSettings');
     assert.equal(p.reads.config, 3);
-    assert.equal(p.el(BOXES.headers).value, 'Authorization: (saved)\nX-Example: (saved)');
-    assert.equal(p.el('#saveStatus').textContent, '✓ Saved');
+    assert.equal(p.el(BOXES.headers).value, 'X-Other: (saved)');
 });
 
 test('the test keeps the saved private-address setting, and a different box on screen waits for Save Settings', async () => {

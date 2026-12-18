@@ -1407,10 +1407,13 @@
                 // carrying them is accepted. The box shows the "(saved)"
                 // markers again, so moving the gateway to another address
                 // needs the values typed again: the server refuses a marker
-                // that would follow it there. The markers are made here at
-                // once, the way the server masks them, then replaced by what
-                // the server reads back. A box the admin edited after the
-                // save left is not touched.
+                // that would follow it there. The box is read-only while the
+                // save is on its way (setSmsSaving). Once the server accepts
+                // it, the box gets the markers of the lines that were sent,
+                // the way the server masks them, with no look at what it shows
+                // by then; the server's own list replaces them only while the
+                // box still shows just those markers. A refused save leaves
+                // the box as the admin typed it, to be corrected.
                 function smsHeaderParts(line) {
                     var at = line.indexOf(':');
                     var name = at > 0 ? line.slice(0, at).trim() : '';
@@ -1424,7 +1427,7 @@
                         var parts = smsHeaderParts(line);
                         return !parts || parts.value !== '(saved)';
                     });
-                    if (!box || !typed || smsHeaderLines(box.value).join('\n') !== lines.join('\n')) return Promise.resolve();
+                    if (!box || !typed) return Promise.resolve();
                     // A line without a name and a value is never sent, and the
                     // server leaves it out too.
                     var masked = lines.map(smsHeaderParts).filter(Boolean)
@@ -1436,6 +1439,20 @@
                         // The markers made here stay: they are what the server
                         // would send back.
                     });
+                }
+                // [#374] Save Settings and Send test SMS both save the header
+                // box. From the click until the flow is over (its step-up
+                // prompt, the read after the proof and the test itself
+                // included), the box is read-only and both buttons are off,
+                // and every ending gives them back.
+                var smsSaving = false;
+                function setSmsSaving(on) {
+                    smsSaving = on;
+                    var box = page.querySelector('#cfgSmsGatewayHeaders');
+                    if (box) box.readOnly = on;
+                    var save = page.querySelector('#btnSaveSettings');
+                    if (save) save.disabled = on;
+                    syncSmsTestButton();
                 }
                 // [#374] A test refused over an SMS limit waits as long as the
                 // server says, while the number and the two daily limits on
@@ -1456,7 +1473,7 @@
                 }
                 function syncSmsTestButton() {
                     var button = page.querySelector('#btnTestSms');
-                    if (button) button.disabled = smsTestHeld();
+                    if (button) button.disabled = smsSaving || smsTestHeld();
                 }
                 function holdSmsTest(request, seconds) {
                     if (smsTestHold) clearTimeout(smsTestHold.timer);
@@ -1851,11 +1868,13 @@
                 // again after a step-up prompt. The private-address switch
                 // belongs to the notification settings: the test keeps its
                 // saved value and asks for Save Settings when the box differs.
+                // The header box and both save buttons are held from the save
+                // to the end of the test (setSmsSaving).
                 // A cached admin.html from before #374 has no such button.
                 var testSmsButton = page.querySelector('#btnTestSms');
                 if (testSmsButton) testSmsButton.addEventListener('click', function() {
                     var out = page.querySelector('#smsTestResult');
-                    if (smsTestHeld()) return;
+                    if (smsSaving || smsTestHeld()) return;
                     var phone = smsTestPhone();
                     if (!/^[+][1-9][0-9]{1,14}$/.test(phone)) {
                         out.style.color = '#f44336';
@@ -1881,6 +1900,7 @@
                     }
                     out.style.color = '#888'; out.textContent = _tr('tfa.admin.settings.saving_sending', 'Saving + sending…');
                     showSmsSaveError('');
+                    setSmsSaving(true);
                     withSmsFields().then(function(c) {
                         return savePluginConfig(c, withSmsFields);
                     }).then(function(r) {
@@ -1920,6 +1940,8 @@
                             out.style.color = '#f44336';
                             out.textContent = '✗ ' + text;
                         });
+                    }).finally(function() {
+                        setSmsSaving(false);
                     });
                 });
                 ['#cfgSmsTestPhone', '#cfgSmsPerPhonePerDay', '#cfgSmsGlobalPerDay'].forEach(function(selector) {
@@ -1929,10 +1951,14 @@
                 var smsMethodEl = page.querySelector('#cfgSmsGatewayMethod');
                 if (smsMethodEl) smsMethodEl.addEventListener('change', syncSmsGetWarning);
                 page.querySelector('#btnSaveSettings').addEventListener('click', function() {
+                    // [#374] One save at a time, with the SMS header box held
+                    // until this one is over (setSmsSaving).
+                    if (smsSaving) return;
                     // [#345] A refusal shown by an earlier Save goes away now.
                     var refusalBox = page.querySelector('#saveRefusal');
                     if (refusalBox) { refusalBox.textContent = ''; refusalBox.style.display = 'none'; }
                     showSmsSaveError('');
+                    setSmsSaving(true);
                     ApiClient.getPluginConfiguration(pluginId).then(function(c) {
                         c.Enabled = page.querySelector('#cfgEnabled').checked;
                         // v2.4: write EnforcementScope + keep legacy RequireForAllUsers
@@ -2129,6 +2155,16 @@
                                 });
                             });
                         });
+                    }).catch(function(e) {
+                        // [#374] A read or a save that got no answer: the
+                        // status line says so, and the hardening fields wait.
+                        return failureMessage(e).then(function(why) {
+                            var s = page.querySelector('#saveStatus');
+                            s.style.color = '#f44336';
+                            s.textContent = '✗ ' + _tr('tfa.admin.common.save_failed', 'Save failed') + (why ? ': ' + why : '');
+                            setTimeout(function() { s.style.color = ''; s.textContent = ''; }, 5000);
+                            return false;
+                        });
                     }).then(function(saved) {
                         // A refused save is on screen; the hardening fields wait
                         // for a save that goes through.
@@ -2149,6 +2185,10 @@
                             method: 'POST',
                             headers: getHeaders(),
                             body: JSON.stringify(hardening),
+                        }).catch(function() {
+                            // [#374] No answer reads as an endpoint error: the
+                            // other settings went through.
+                            return { ok: false, status: 0 };
                         }).then(function(r) {
                             var s = page.querySelector('#saveStatus');
                             var replaced = proxyError(r);
@@ -2167,6 +2207,8 @@
                             }
                             setTimeout(function() { s.style.color = ''; s.textContent = ''; }, 3500);
                         });
+                    }).finally(function() {
+                        setSmsSaving(false);
                     });
                 });
                 var _stepUpWindowSeconds = null;
