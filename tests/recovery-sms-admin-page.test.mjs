@@ -74,7 +74,8 @@ const masked = config => {
 // passkeys-disabled-admin-page.test.mjs). Every element the script looks up
 // exists and keeps what the script writes, except the ids in missing.
 // routes answers a request by "METHOD path": a list answers in order, a
-// function gets the body and the server. Configuration and hardening saves
+// function gets the body and the server, and may answer later through a
+// promise. Configuration and hardening saves
 // without a route succeed (a configuration save is stored); any other
 // request without a route fails the test. A configuration read comes back
 // masked as the server sends it; onRead sees each read by its count first,
@@ -178,7 +179,7 @@ function adminPage({config = {}, routes = {}, language, confirmAnswer = true, mi
             if (path !== 'TwoFactorAuth/MyStatus') events.push(`${method} ${path}`);
             const route = routes[`${method} ${path}`];
             let next;
-            if (typeof route === 'function') next = route(body, server);
+            if (typeof route === 'function') next = await route(body, server);
             else if (Array.isArray(route)) {
                 next = route.shift();
                 assert(next, `no answer left for ${method} ${path}`);
@@ -554,11 +555,15 @@ for (const button of ['#btnSaveSettings', '#btnTestSms']) {
         await p.click(button);
         assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true, 'the step-up prompt is open');
         assert.deepEqual(lockOf(p), LOCKED, 'held while the prompt is open');
-        // A click on either button starts nothing meanwhile.
+        // A click on either button starts nothing meanwhile, so it never
+        // reaches the prompt: Save Settings then Send test SMS, and the
+        // reverse, leave it as the admin typed it.
+        p.el('#tfa-stepup-code').value = '12';
         const before = p.paths().length;
         await p.click('#btnSaveSettings');
         await p.click('#btnTestSms');
         assert.equal(p.paths().length, before, 'no second save starts');
+        assert.equal(p.el('#tfa-stepup-code').value, '12', 'the open prompt keeps what was typed');
         await p.proveStepUp();
         // Save: its read, the refused POST, the prompt's read, the replay
         // and the read back. The test also reads again after the proof and
@@ -656,6 +661,142 @@ for (const button of ['#btnSaveSettings', '#btnTestSms']) {
         await p.click('#btnSaveSettings');
         assert.deepEqual(p.calls('POST', CONFIG).at(-1).body.SmsGatewayHeaders, ['X-Example: newer']);
         assert.equal(p.el(BOXES.headers).value, 'X-Example: (saved)');
+    });
+}
+
+// [#374] One step-up prompt at a time. The SMTP test saves the settings
+// through the same prompt, and nothing holds it back while a save from Save
+// Settings or Send test SMS is on its way. A request that asks for a proof
+// while the prompt is open is cancelled at once, and the prompt stays as it
+// is for the request that opened it, which goes on after the proof.
+const DENIED = {status: 403, body: PROOF_REQUIRED};
+const SMTP_TEST = 'TwoFactorAuth/TestSmtp';
+const EMAIL_CODE = 'TwoFactorAuth/StepUp/UserEmailSend';
+// What the prompt shows.
+const promptOf = p => ({
+    open: p.el('#tfa-stepup-overlay').classList.contains('active'),
+    code: p.el('#tfa-stepup-code').value,
+    error: p.el('#tfa-stepup-error').textContent,
+    status: p.el('#tfa-stepup-status').textContent,
+    emailOff: p.el('#tfa-stepup-email').disabled,
+});
+// The prompt of an admin midway through it: a code asked for by email, a
+// submit with nothing typed, then the first digits.
+const MIDWAY = {
+    open: true, code: '12', error: 'Enter a code.',
+    status: 'Code sent. Check your email and enter the code above.', emailOff: true,
+};
+async function fillMidway(p) {
+    await p.click('#tfa-stepup-email');
+    await p.click('#tfa-stepup-submit');
+    p.el('#tfa-stepup-code').value = '12';
+    assert.deepEqual(promptOf(p), MIDWAY);
+}
+// An answer given when the test says.
+function heldAnswer() {
+    let release;
+    const answer = new Promise(resolve => { release = resolve; });
+    return {answer, release};
+}
+// The status line of each button after a save that lost its prompt.
+const CANCELLED_TEXT = {
+    '#btnSaveSettings': ['#saveStatus', '✗ Save failed (HTTP 403)'],
+    '#btnTestSms': ['#smsTestResult', '✗ Save failed: Step-up verification required.'],
+};
+
+for (const button of ['#btnSaveSettings', '#btnTestSms']) {
+    test(`a proof the SMTP test asks for while the prompt of ${button} is open is cancelled at once, and ${button} goes on after the proof`, async () => {
+        const smtp = heldAnswer();
+        let saves = 0;
+        const p = adminPage({config: SMS_CONFIG, routes: {
+            // The SMTP test saves first and is answered last.
+            [`POST ${CONFIG}`]: () => (++saves === 1 ? smtp.answer : saves === 2 ? DENIED : {status: 200}),
+            [`POST ${EMAIL_CODE}`]: [{status: 200, body: {}}],
+            [`POST ${SMS_TEST}`]: [ACCEPTED],
+        }});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el('#cfgSmtpTestTo').value = 'admin@example.test';
+        p.el(BOXES.headers).value = 'X-Example: sample';
+        await p.click('#btnTestSmtp');
+        await p.click(button);
+        await fillMidway(p);
+        smtp.release(DENIED);
+        await settle();
+        assert.equal(p.el('#smtpTestResult').textContent, '✗ Step-up verification required.', 'the SMTP test ends at once, as after a cancel');
+        assert.deepEqual(promptOf(p), MIDWAY, 'the prompt keeps its code, its error and its status');
+        assert.deepEqual(lockOf(p), LOCKED, `${button} still waits for its proof`);
+        await p.proveStepUp();
+        assert.deepEqual(p.calls('POST', VERIFY).map(c => c.body), [{Code: '123456'}]);
+        if (button === '#btnTestSms') {
+            assert.equal(p.el('#smsTestResult').textContent, '✓ ' + en[S + 'sms_test_sent'] + ' (HTTP 202)');
+        } else {
+            assert.equal(p.el('#saveStatus').textContent, '✓ Saved');
+        }
+        assert.equal(p.el(BOXES.headers).value, 'X-Example: (saved)');
+        assert.deepEqual(lockOf(p), OPEN);
+        assert.equal(p.calls('POST', CONFIG).length, 3, 'the SMTP save once, then the refused save and its replay');
+        assert.equal(p.calls('POST', SMTP_TEST).length, 0, 'no mail goes out without its proof');
+    });
+
+    test(`while the prompt of the SMTP test is open, a proof ${button} asks for is cancelled at once and gives the box and the buttons back`, async () => {
+        const own = heldAnswer();
+        let saves = 0;
+        const p = adminPage({config: SMS_CONFIG, routes: {
+            // The save of the button goes first and is answered last.
+            [`POST ${CONFIG}`]: () => (++saves === 1 ? own.answer : saves === 2 ? DENIED : {status: 200}),
+            [`POST ${EMAIL_CODE}`]: [{status: 200, body: {}}],
+            [`POST ${SMTP_TEST}`]: [{status: 200, body: {message: 'Test email sent.'}}],
+        }});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el('#cfgSmtpTestTo').value = 'admin@example.test';
+        p.el(BOXES.headers).value = 'X-Example: sample';
+        await p.click(button);
+        assert.deepEqual(lockOf(p), LOCKED);
+        await p.click('#btnTestSmtp');
+        await fillMidway(p);
+        own.release(DENIED);
+        await settle();
+        assert.deepEqual(lockOf(p), OPEN, `${button} ends at once`);
+        const [line, text] = CANCELLED_TEXT[button];
+        assert.equal(p.el(line).textContent, text);
+        assert.equal(p.el(BOXES.headers).value, 'X-Example: sample', 'nothing was saved, so the typed lines stay');
+        assert.deepEqual(promptOf(p), MIDWAY, 'the prompt keeps its code, its error and its status');
+        await p.proveStepUp();
+        assert.equal(p.el('#smtpTestResult').textContent, '✓ Test email sent.', 'the SMTP test goes on after the proof');
+        assert.deepEqual(p.calls('POST', SMTP_TEST).map(c => c.body), [{toAddress: 'admin@example.test'}]);
+        assert.deepEqual(p.calls('POST', VERIFY).map(c => c.body), [{Code: '123456'}]);
+        assert.equal(p.calls('POST', SMS_TEST).length, 0);
+        assert.equal(p.calls('POST', 'TwoFactorAuth/Admin/HardeningConfig').length, 0);
+    });
+
+    // Ported from the short review of the sixth round (R2), where the box and
+    // both buttons stayed held for good.
+    test(`the SMTP test asking for a proof while the prompt of ${button} is open leaves nothing held once that prompt is cancelled`, async () => {
+        const smtp = heldAnswer();
+        let saves = 0;
+        const p = adminPage({config: SMS_CONFIG, routes: {[`POST ${CONFIG}`]: () => (++saves === 1 ? smtp.answer : DENIED)}});
+        await p.openSettings();
+        p.el('#cfgSmsTestPhone').value = '+14155550123';
+        p.el('#cfgSmtpTestTo').value = 'test@example.test';
+        p.el(BOXES.headers).value = 'X-Example: synthetic';
+        await p.click('#btnTestSmtp');
+        assert.equal(p.calls('POST', CONFIG).length, 1);
+        assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), false);
+        await p.click(button);
+        assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true);
+        smtp.release(DENIED);
+        await settle();
+        assert.equal(p.calls('POST', CONFIG).length, 2);
+        assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), true);
+        assert(p.el('#smtpTestResult').textContent.startsWith('✗'), 'the SMTP test has ended');
+        await p.click('#tfa-stepup-cancel');
+        assert.equal(p.el('#tfa-stepup-overlay').classList.contains('active'), false);
+        assert.deepEqual(lockOf(p), OPEN);
+        assert.equal(p.el(BOXES.headers).value, 'X-Example: synthetic');
+        await p.click('#btnSaveSettings');
+        assert.equal(p.calls('POST', CONFIG).length, 3, 'a new save starts');
     });
 }
 

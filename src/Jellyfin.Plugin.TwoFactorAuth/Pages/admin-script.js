@@ -157,6 +157,12 @@
 
                 function promptStepUpProof() {
                     return new Promise(function(resolve) {
+                        // [#374] One request at a time: one that asks while
+                        // the prompt is open is cancelled at once, and the
+                        // prompt stays as it is for the request that opened
+                        // it. Taking its place would leave that one waiting
+                        // for good.
+                        if (_stepUpResolve) { resolve(null); return; }
                         _stepUpResolve = resolve;
                         stepUpErrorEl.textContent = '';
                         stepUpStatusEl.textContent = '';
