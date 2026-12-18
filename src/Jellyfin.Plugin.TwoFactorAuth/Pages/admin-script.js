@@ -1349,6 +1349,7 @@
                     setValue('#cfgSmsPerResetToken', countOr(c.SmsPerResetToken, 3));
                     showSmsSaveError('');
                     syncSmsGetWarning();
+                    noteSmsLimits(c);
                     syncSmsTestButton();
                 }
                 // Save Settings writes all of it; Send test SMS only the gateway.
@@ -1369,6 +1370,8 @@
                     c.SmsGatewayHeaders = smsHeaderLines(page.querySelector('#cfgSmsGatewayHeaders').value);
                     c.SmsGatewayBodyTemplate = page.querySelector('#cfgSmsGatewayBodyTemplate').value.trim();
                     c.SmsMessageTemplate = page.querySelector('#cfgSmsMessageTemplate').value.trim();
+                    // c was just read from the server: its limits are the saved ones.
+                    noteSmsLimits(c);
                     c.SmsPerPhonePerDay = Math.max(0, intField('#cfgSmsPerPhonePerDay', countOr(c.SmsPerPhonePerDay, 5)));
                     c.SmsGlobalPerDay = Math.max(0, intField('#cfgSmsGlobalPerDay', countOr(c.SmsGlobalPerDay, 100)));
                     c.SmsPerResetToken = Math.max(0, intField('#cfgSmsPerResetToken', countOr(c.SmsPerResetToken, 3)));
@@ -1461,32 +1464,44 @@
                     syncSmsTestButton();
                 }
                 // [#374] A test refused over an SMS limit waits as long as the
-                // server says, while the number and the two daily limits on
-                // screen are those it was refused with: another number may
-                // still fit its own limit and a changed limit may let it
-                // through, so the server decides those. Each refusal keeps
-                // its own wait, for its number (written any way) and the
-                // limits the save before it sent, and only the end of that
-                // wait takes it away.
+                // server says, while the number and the two daily limits the
+                // next save would send are those it was refused with: another
+                // number may still fit its own limit and a changed limit may
+                // let it through, so the server decides those. Each refusal
+                // keeps its own wait, for its number (written any way) and
+                // the limits the save before it sent, and only the end of
+                // that wait takes it away.
                 var smsTestHolds = [];
+                // [#374] The two daily limits as this page last read them from
+                // the server or saved them: a limit box without a whole
+                // number keeps the saved value on the next save
+                // (applySmsFields). Unknown before the first read.
+                var smsSavedLimits = { perPhone: NaN, global: NaN };
+                function noteSmsLimits(c) {
+                    smsSavedLimits = {
+                        perPhone: Math.max(0, countOr(c.SmsPerPhonePerDay, 5)),
+                        global: Math.max(0, countOr(c.SmsGlobalPerDay, 100)),
+                    };
+                }
                 function smsTestPhone() {
                     var el = page.querySelector('#cfgSmsTestPhone');
                     return String((el && el.value) || '').replace(/[\s().-]/g, '');
                 }
                 // The limit the next test would save from a box, as
-                // applySmsFields reads it. A box without a whole number keeps
-                // the saved value, which the page may not know: it matches no
-                // wait, and the server decides.
-                function smsTestLimit(selector) {
-                    return Math.max(0, intField(selector, NaN));
+                // applySmsFields reads it: saved stands in for a box without a
+                // whole number.
+                function smsTestLimit(selector, saved) {
+                    return Math.max(0, intField(selector, saved));
                 }
-                function smsTestHeld() {
-                    var phone = smsTestPhone();
-                    var perPhone = smsTestLimit('#cfgSmsPerPhonePerDay');
-                    var global = smsTestLimit('#cfgSmsGlobalPerDay');
+                function smsTestHeldFor(phone, perPhone, global) {
                     return smsTestHolds.some(function(hold) {
                         return hold.phone === phone && hold.perPhone === perPhone && hold.global === global;
                     });
+                }
+                function smsTestHeld() {
+                    return smsTestHeldFor(smsTestPhone(),
+                        smsTestLimit('#cfgSmsPerPhonePerDay', smsSavedLimits.perPhone),
+                        smsTestLimit('#cfgSmsGlobalPerDay', smsSavedLimits.global));
                 }
                 function syncSmsTestButton() {
                     var button = page.querySelector('#btnTestSms');
@@ -1910,9 +1925,17 @@
                             }
                             applySmsFields(c);
                             sent = { headers: c.SmsGatewayHeaders, perPhone: c.SmsPerPhonePerDay, global: c.SmsGlobalPerDay };
+                            // [#374] The limits read now may be those of a
+                            // refused test after all: then nothing is saved.
+                            if (smsTestHeldFor(phone, sent.perPhone, sent.global)) {
+                                var held = new Error('A refused test still waits for these limits.');
+                                held.smsTestHeld = true;
+                                throw held;
+                            }
                             return c;
                         });
                     }
+                    var before = { color: out.style.color, text: out.textContent };
                     out.style.color = '#888'; out.textContent = _tr('tfa.admin.settings.saving_sending', 'Saving + sending…');
                     showSmsSaveError('');
                     setSmsSaving(true);
@@ -1920,6 +1943,7 @@
                         return savePluginConfig(c, withSmsFields);
                     }).then(function(r) {
                         if (!r.ok) return Promise.reject(r);
+                        noteSmsLimits({ SmsPerPhonePerDay: sent.perPhone, SmsGlobalPerDay: sent.global });
                         return refreshSmsHeaders(sent.headers).then(function() {
                             sent.headers = null;
                             return stepUpFetch('TwoFactorAuth/Sms/Test', {
@@ -1944,6 +1968,13 @@
                         if (r && r.privateUnsaved) {
                             out.style.color = '#f44336';
                             out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_private_unsaved', '"Allow notifications to private/LAN addresses" under Push Notifications differs from the saved setting. Save it with "Save Settings" first, then send the test again.');
+                            return;
+                        }
+                        // Held, as a click on the held button would have been:
+                        // the line goes back to what it said.
+                        if (r && r.smsTestHeld) {
+                            out.style.color = before.color;
+                            out.textContent = before.text;
                             return;
                         }
                         // The save was refused: nothing was tested.
@@ -2150,6 +2181,7 @@
                                 // [#345] The step-up modal caches whether passkeys
                                 // are allowed, and this save may have changed it.
                                 _stepUpFactorsPromise = null;
+                                noteSmsLimits(c);
                                 return refreshSmsHeaders(c.SmsGatewayHeaders).then(function() { return true; });
                             }
                             // Nothing was saved, and the form keeps what the
