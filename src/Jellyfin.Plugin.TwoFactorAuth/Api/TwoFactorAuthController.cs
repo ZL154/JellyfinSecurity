@@ -5471,9 +5471,19 @@ public class TwoFactorAuthController : ControllerBase
     private async Task<IActionResult> SendResetCodeAsync(string? token, string method)
     {
         var svc = ResolvePasswordResetService(HttpContext);
-        if (svc is null) return StatusCode(503, new { message = "Password recovery is unavailable." });
+        if (svc is null) return StatusCode(503, new { sent = false, message = "Password recovery is unavailable." });
         var result = await svc.SendAsync(token, method).ConfigureAwait(false);
-        return result.HasValue ? DeliveryResult(result.Value) : BadRequest(new { message = "Invalid link or method." });
+        if (result is not { } delivery) return BadRequest(new { sent = false, message = "Invalid link or method." });
+        if (delivery.RetryAfterSeconds > 0)
+            return StatusCode(429, new { sent = false, message = "Send limit reached.", retryAfterSeconds = delivery.RetryAfterSeconds });
+        if (!delivery.Sent) return StatusCode(503, new { sent = false, message = "Unable to send a verification code." });
+        return Ok(new
+        {
+            sent = true,
+            expiresInMinutes = delivery.ExpiresInMinutes,
+            expiresInSeconds = delivery.ExpiresInSeconds,
+            resendAfterSeconds = delivery.ResendAfterSeconds,
+        });
     }
 
     [HttpPost("PasswordReset/Verify")]

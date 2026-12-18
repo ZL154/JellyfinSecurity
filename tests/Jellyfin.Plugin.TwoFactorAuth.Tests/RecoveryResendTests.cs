@@ -1,12 +1,164 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Services;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Tests;
 
 public sealed partial class RecoveryChannelTests
 {
+    private Task<IActionResult> SendCodeAsync(string token, bool sms)
+        => sms ? Send(token) : _api.SendResetTelegram(new() { Token = token });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_send_reports_default_code_lifetime_and_configured_wait(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        _config.RecoveryResendSeconds = 87;
+
+        var body = Body(await SendCodeAsync(Token(), sms));
+        Assert.True(body.GetProperty("sent").GetBoolean());
+        Assert.Equal(5, body.GetProperty("expiresInMinutes").GetInt32());
+        Assert.Equal(300, body.GetProperty("expiresInSeconds").GetInt32());
+        Assert.Equal(87, body.GetProperty("resendAfterSeconds").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_send_caps_remaining_seconds_at_link_expiry(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        var token = Token();
+        _clock.Advance(29 * 60);
+
+        var body = Body(await SendCodeAsync(token, sms));
+        var code = sms ? _handler.Code : Regex.Match(_telegram!, "[0-9]{6}").Value;
+        Assert.Equal(6, code.Length);
+        Assert.Equal(5, body.GetProperty("expiresInMinutes").GetInt32());
+        Assert.Equal(60, body.GetProperty("expiresInSeconds").GetInt32());
+        _clock.Advance(60);
+        Assert.False(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, sms ? "sms" : "telegram", code)));
+    }
+
+    [Fact]
+    public async Task Reset_send_uses_installed_lifetime_and_remaining_wait_after_configuration_change()
+    {
+        await EnrollAsync();
+        var token = Token();
+        _handler.Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var send = Send(token);
+        try
+        {
+            await _handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            _clock.Advance(7);
+            var updated = ConfigSecrets.Redact(_config);
+            updated.RecoveryCodeTtlMinutes = 10;
+            updated.RecoveryResendSeconds = 120;
+            Plugin.Instance!.UpdateConfiguration(updated);
+        }
+        finally
+        {
+            _handler.Hold.SetResult();
+        }
+
+        var body = Body(await send);
+        Assert.Equal(5, body.GetProperty("expiresInMinutes").GetInt32());
+        Assert.Equal(300, body.GetProperty("expiresInSeconds").GetInt32());
+        Assert.Equal(53, body.GetProperty("resendAfterSeconds").GetInt32());
+        Assert.Equal(53, ErrorBody(await Send(token), 429).GetProperty("retryAfterSeconds").GetInt32());
+        _clock.Advance(300);
+        Assert.True(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, "sms", _handler.Code)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_for_invalid_link_or_unavailable_method(bool sms)
+    {
+        foreach (var token in new[] { "invalid", Token() })
+        {
+            var body = ErrorBody(await SendCodeAsync(token, sms), 400);
+            Assert.Equal("Invalid link or method.", body.GetProperty("message").GetString());
+            Assert.False(body.GetProperty("sent").GetBoolean());
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_when_recovery_is_unavailable(bool sms)
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+        _api.HttpContext.RequestServices = services;
+        var body = ErrorBody(await SendCodeAsync(Token(), sms), 503);
+        Assert.Equal("Password recovery is unavailable.", body.GetProperty("message").GetString());
+        Assert.False(body.GetProperty("sent").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_on_channel_failure(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        _handler.Status = HttpStatusCode.BadGateway;
+        _telegramAccepted = false;
+
+        var body = ErrorBody(await SendCodeAsync(Token(), sms), 503);
+        Assert.Equal("Unable to send a verification code.", body.GetProperty("message").GetString());
+        Assert.False(body.GetProperty("sent").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_and_retry_delay_on_limit(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        var token = Token();
+        Assert.Equal(200, Status(await SendCodeAsync(token, sms)));
+
+        var body = ErrorBody(await SendCodeAsync(token, sms), 429);
+        Assert.Equal("Send limit reached.", body.GetProperty("message").GetString());
+        Assert.Equal(60, body.GetProperty("retryAfterSeconds").GetInt32());
+        Assert.False(body.GetProperty("sent").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Resend_failure_preserves_four_wrong_attempts_and_the_fifth_invalidates_the_link()
+    {
+        await EnrollAsync();
+        var token = Token();
+        Assert.Equal(200, Status(await Send(token)));
+        var first = _handler.Code;
+        Assert.Equal(6, first.Length);
+        var wrong = first == "000000" ? "000001" : "000000";
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(400, Status(await Verify(token, "sms", wrong)));
+        }
+
+        _clock.Advance(60);
+        _handler.Status = HttpStatusCode.BadGateway;
+        Assert.Equal(503, Status(await Send(token)));
+        Assert.True(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, "sms", wrong)));
+        Assert.False(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, "sms", first)));
+    }
+
     [Fact]
     public Task Resend_at_daily_sms_limit_per_phone_keeps_the_first_code()
     {

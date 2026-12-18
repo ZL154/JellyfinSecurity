@@ -12,6 +12,9 @@ namespace Jellyfin.Plugin.TwoFactorAuth.Services;
 internal readonly record struct Delivery(int? StatusCode, string? Error = null, int RetryAfterSeconds = 0)
 {
     internal bool Sent => StatusCode is >= 200 and < 300;
+    internal int ExpiresInMinutes { get; init; }
+    internal int ExpiresInSeconds { get; init; }
+    internal int ResendAfterSeconds { get; init; }
     internal static Delivery Limited(int seconds) => new(null, "Send limit reached.", Math.Max(1, seconds));
 }
 

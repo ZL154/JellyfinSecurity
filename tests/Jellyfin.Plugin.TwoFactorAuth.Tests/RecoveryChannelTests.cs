@@ -50,6 +50,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
     private readonly ConfigExportService _export;
     private string? _chat;
     private string? _telegram;
+    private bool _telegramAccepted = true;
 
     public RecoveryChannelTests()
     {
@@ -75,7 +76,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
         {
             _chat = chat;
             _telegram = text;
-            return Task.FromResult((true, (string?)null));
+            return Task.FromResult((_telegramAccepted, (string?)null));
         }, _clock);
         _reset = new PasswordResetService(_users, _sessions, _email, _resetLog, channels);
         _services = new ServiceCollection().AddSingleton(_reset).AddSingleton(channels).BuildServiceProvider();
@@ -505,6 +506,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
     {
         public HttpStatusCode Status { get; set; } = HttpStatusCode.Accepted;
         public bool Throw { get; set; }
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource? Hold { get; set; }
         public string? Header { get; private set; }
         public int Calls { get; private set; }
@@ -514,6 +516,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls++;
+            Started.TrySetResult();
             if (Hold != null) await Hold.Task.WaitAsync(cancellationToken);
             Header = request.Headers.GetValues("X-Test").Single();
             Body = request.Content is null ? request.RequestUri!.Query : await request.Content.ReadAsStringAsync(cancellationToken);
