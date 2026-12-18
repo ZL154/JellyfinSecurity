@@ -62,6 +62,11 @@
             #TwoFactorAuth .tfa-btn-danger:hover { background: rgba(244,67,54,0.25); }
             #TwoFactorAuth .tfa-btn-success { background: rgba(76,175,80,0.15); color: #4caf50; border: 1px solid rgba(76,175,80,0.3); }
             #TwoFactorAuth .tfa-btn-success:hover { background: rgba(76,175,80,0.25); }
+            /* [#374] Held while a save carries the SMS headers (setSmsSaving),
+               and the test button while a refused test waits. */
+            #TwoFactorAuth #btnSaveSettings:disabled { opacity: .55; cursor: not-allowed; }
+            #TwoFactorAuth #btnTestSms:disabled { cursor: not-allowed; }
+            #TwoFactorAuth #cfgSmsGatewayHeaders[readonly] { opacity: .75; cursor: not-allowed; }
             #TwoFactorAuth .tfa-empty { text-align: center; padding: 40px; color: #666; font-size: 14px; }
             #TwoFactorAuth .tfa-stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 14px; }
             #TwoFactorAuth .tfa-stat { background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 18px; }
