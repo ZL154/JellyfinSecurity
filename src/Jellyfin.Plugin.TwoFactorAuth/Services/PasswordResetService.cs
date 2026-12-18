@@ -258,7 +258,6 @@ public class PasswordResetService
 
             if (method == "sms") entry.SmsCount++;
             entry.NextSend = Now.AddSeconds(RecoveryChannels.Cooldown(config));
-            entry.Challenge = null;
             var code = DeliveryCode.Generate();
             var result = await _channels!.SendAsync(config, data!, method, code).ConfigureAwait(false);
             if (result.Sent)
