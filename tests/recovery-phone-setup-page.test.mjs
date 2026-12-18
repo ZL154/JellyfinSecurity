@@ -447,25 +447,35 @@ test('an email save that raced another change shows what is saved now, apart fro
     assert.equal(p.el('emailInput').value, 'me@example.org', 'the draft stays for review');
     assert.equal(p.el('emailCurrent').textContent, tr('tfa.setup.contact.email_current').replace('{email}', 'current@example.org'));
     assert.equal(p.el('emailCurrent').style.display, 'block');
+    assert.ok(!p.el('emailReadError').classList.contains('show'), 'a read that worked raises no alert');
     assert.ok(!p.el('emailSuccess').classList.contains('show'));
 });
 
-test('after an email conflict an empty saved address or a failed read is said plainly', async () => {
+test('after an email conflict the saved address is a status, and a failed read an alert', async () => {
+    // The saved address, even when none is saved, goes to the status line.
     const none = page({answers: [CONFLICT, {email: ''}]});
     none.el('emailInput').value = 'me@example.org';
     await none.context.saveEmail();
     assert.equal(none.el('emailCurrent').textContent, tr('tfa.setup.contact.email_current_none'));
+    assert.equal(none.el('emailCurrent').style.display, 'block');
+    assert.ok(!none.el('emailReadError').classList.contains('show'));
+    assert.equal(none.el('emailReadError').textContent, '');
 
+    // A read that fails goes to the alert, and the status line stays hidden.
     for (const answer of [{status: 500, body: {}}, {}, {email: null}]) {
         const p = page({answers: [CONFLICT, answer]});
         p.el('emailInput').value = 'me@example.org';
         await p.context.saveEmail();
-        assert.equal(p.el('emailCurrent').textContent, tr('tfa.setup.contact.email_read_failed'), JSON.stringify(answer));
+        const label = JSON.stringify(answer);
+        assert.equal(p.el('emailReadError').textContent, tr('tfa.setup.contact.email_read_failed'), label);
+        assert.ok(p.el('emailReadError').classList.contains('show'), label);
+        assert.equal(p.el('emailCurrent').style.display, 'none', label);
+        assert.equal(p.el('emailCurrent').textContent, '', label);
         assert.equal(p.el('emailError').textContent, tr('tfa.setup.contact.save_conflict'));
     }
 });
 
-test('a new email attempt hides the saved address it showed, and a success never shows one', async () => {
+test('a new email attempt hides the saved address or the alert it showed, and a success shows neither', async () => {
     const p = page({answers: [CONFLICT, {email: 'current@example.org'}, {message: 'Saved.'}]});
     p.el('emailInput').value = 'me@example.org';
     await p.context.saveEmail();
@@ -473,6 +483,15 @@ test('a new email attempt hides the saved address it showed, and a success never
     await p.context.saveEmail();
     assert.equal(p.el('emailCurrent').style.display, 'none');
     assert.equal(p.el('emailSuccess').textContent, tr('tfa.setup.email.saved'));
+
+    const failed = page({answers: [CONFLICT, {status: 500, body: {}}, {message: 'Saved.'}]});
+    failed.el('emailInput').value = 'me@example.org';
+    await failed.context.saveEmail();
+    assert.ok(failed.el('emailReadError').classList.contains('show'));
+    await failed.context.saveEmail();
+    assert.ok(!failed.el('emailReadError').classList.contains('show'));
+    assert.equal(failed.el('emailReadError').textContent, '');
+    assert.equal(failed.el('emailSuccess').textContent, tr('tfa.setup.email.saved'));
 });
 
 test('email Save stays off until the read after a conflict is over, so a late read cannot follow a newer save', async () => {
@@ -762,6 +781,10 @@ test('the new phone fields carry translated labels and their results are announc
     assert.match(setup, /<div class="alert success" id="phoneSuccess" role="status"><\/div>/);
     assert.match(setup, /<div class="alert error" id="phoneError" role="alert"><\/div>/);
     assert.match(setup, /id="emailCurrent"[^>]*role="status"/);
+    assert.match(setup, /<div class="alert error" id="emailReadError" role="alert"><\/div>/);
+    // The card's own result boxes keep the markup they had before #374.
+    assert.match(setup, /<div class="alert success" id="emailSuccess"><\/div>/);
+    assert.match(setup, /<div class="alert error" id="emailError"><\/div>/);
 });
 
 test('the password prompt names its dialog and its field, and announces its error', async () => {

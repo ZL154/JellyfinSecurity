@@ -291,8 +291,9 @@
                     <input type="email" id="emailInput" data-i18n-placeholder="tfa.setup.email.placeholder" placeholder="you@example.com" />
                     <button class="btn-primary" id="btnSaveEmail" data-i18n-key="tfa.setup.email.btn_save">Save</button>
                 </div>
-                <!-- [#374] What the server holds after a save that did not land, apart from the draft above. -->
+                <!-- [#374] What the server holds after a save that did not land, apart from the draft above, or an alert when it cannot be read. -->
                 <p class="muted" id="emailCurrent" role="status" style="display:none;margin:8px 0 0;"></p>
+                <div class="alert error" id="emailReadError" role="alert"></div>
                 <div class="alert success" id="emailSuccess"></div>
                 <div class="alert error" id="emailError"></div>
             </div>
@@ -1891,6 +1892,9 @@
             var ok = document.getElementById('emailSuccess'), err = document.getElementById('emailError');
             ok.classList.remove('show'); err.classList.remove('show');
             document.getElementById('emailCurrent').style.display = 'none';
+            var readError = document.getElementById('emailReadError');
+            readError.classList.remove('show');
+            readError.textContent = '';
             var email = document.getElementById('emailInput').value.trim();
             emailSaving = true;
             button.disabled = true;
@@ -1920,7 +1924,8 @@
         }
 
         // [#374] The address the server holds now, as text apart from the
-        // draft in the field.
+        // draft in the field. A read that fails is announced as an alert,
+        // not as a status.
         async function showSavedEmail() {
             var line = document.getElementById('emailCurrent');
             try {
@@ -1929,10 +1934,12 @@
                 line.textContent = r.email
                     ? _tr('tfa.setup.contact.email_current', 'Saved address: {email}').split('{email}').join(r.email)
                     : _tr('tfa.setup.contact.email_current_none', 'No address is saved.');
+                line.style.display = 'block';
             } catch (e) {
-                line.textContent = _tr('tfa.setup.contact.email_read_failed', 'The saved address could not be read. Reload the page before trying again.');
+                var readError = document.getElementById('emailReadError');
+                readError.textContent = _tr('tfa.setup.contact.email_read_failed', 'The saved address could not be read. Reload the page before trying again.');
+                readError.classList.add('show');
             }
-            line.style.display = 'block';
         }
 
         document.getElementById('btnSaveEmail').addEventListener('click', saveEmail);
