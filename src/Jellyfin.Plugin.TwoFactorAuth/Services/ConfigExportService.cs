@@ -111,9 +111,12 @@ public class ConfigExportService
                 redacted.Add($"OidcProviders[{i}].ClientSecret");
             }
         }
-        // [#268] The extra webhook headers are where a receiver's credential
-        // goes (Authorization: Bearer ..., X-Api-Key: ...), and the admin page
-        // no longer reads their values back either.
+        // Custom SMS and webhook headers can contain provider credentials.
+        if (redactedCfg.SmsGatewayHeaders is { Length: > 0 })
+        {
+            redactedCfg.SmsGatewayHeaders = Array.Empty<string>();
+            redacted.Add(nameof(PluginConfiguration.SmsGatewayHeaders));
+        }
         if (redactedCfg.WebhookHeaders is { Length: > 0 })
         {
             redactedCfg.WebhookHeaders = System.Array.Empty<string>();
@@ -244,6 +247,7 @@ public class ConfigExportService
         var users = await _store.GetAllUsersAsync().ConfigureAwait(false);
         var history = await _score.GetHistoryAsync(365).ConfigureAwait(false);
 
+        // Only the encrypted backup preserves verified recovery contacts.
         var payload = new FullExportPayload
         {
             Configuration = DeepCloneViaJson(live), // secrets NOT redacted
@@ -315,7 +319,7 @@ public class ConfigExportService
             {
                 foreach (var u in full.Users)
                 {
-                    await _store.SaveUserDataAsync(u).ConfigureAwait(false);
+                    await _store.ImportUserDataAsync(u).ConfigureAwait(false);
                 }
                 warnings.Add($"Imported {full.Users.Count} user record(s) — admin re-verification recommended");
             }
@@ -334,6 +338,8 @@ public class ConfigExportService
             catch (System.Text.Json.JsonException ex) { return new ImportResult(false, $"Payload malformed: {ex.Message}"); }
             if (plain is null) return new ImportResult(false, "Payload was null");
 
+            plain.Configuration.SmsGatewayEnabled = false;
+            warnings.Add("SMS gateway disabled. Review its address and credentials before enabling it.");
             var (refusal, retired) = await ApplyConfiguration(plain.Configuration).ConfigureAwait(false);
             if (refusal is not null) return refusal;
             if (retired > 0)
@@ -382,16 +388,31 @@ public class ConfigExportService
                 string.Join(", ", changedProviders), retired.Count);
         }
 
-        // Mutate the live config in place via reflection so any held reference to
-        // Plugin.Instance.Configuration sees the new values immediately.
-        foreach (var prop in typeof(PluginConfiguration).GetProperties(
-            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+        lock (Plugin.MailboxLock)
         {
-            if (!prop.CanWrite) continue;
-            prop.SetValue(live, prop.GetValue(clone));
+            // The passkey and provider checks above used this instance.
+            if (!ReferenceEquals(live, _configAccessor()))
+            {
+                return (new ImportResult(false, "Configuration changed during import. Try again."), retired.Count);
+            }
+
+            Plugin.ReconcileMailboxVersions(live, clone);
+            // Apply in place so existing references see the imported settings.
+            foreach (var prop in typeof(PluginConfiguration).GetProperties(
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+            {
+                if (prop.CanWrite) prop.SetValue(live, prop.GetValue(clone));
+            }
+            live.EmptyMailboxVersions = clone.EmptyMailboxVersions;
+
+            // An isolated configuration accessor does not own the host's settings.
+            var plugin = Plugin.Instance;
+            if (plugin is not null && ReferenceEquals(live, plugin.Configuration))
+            {
+                plugin.SaveConfiguration();
+            }
         }
 
-        Plugin.Instance?.SaveConfiguration();
         _logger.LogInformation("Plugin configuration applied from import");
         return (null, retired.Count);
     }

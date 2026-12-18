@@ -91,7 +91,12 @@ public class PluginConfigStepUpFilter : IAsyncActionFilter
         var executed = await next().ConfigureAwait(false);
         // [#345] The save path checks Jellyfin's already-deserialized configuration.
         // Translate its refusal here, after step-up, while the response is unwritten.
-        if (executed.Exception is PasskeyDisableException refusal)
+        if (executed.Exception is Configuration.SmsSettingsException settings)
+        {
+            executed.ExceptionHandled = true;
+            executed.Result = new BadRequestObjectResult(new { message = settings.Message });
+        }
+        else if (executed.Exception is PasskeyDisableException refusal)
         {
             executed.ExceptionHandled = true;
             executed.Result = new ConflictObjectResult(refusal.ToResponse());

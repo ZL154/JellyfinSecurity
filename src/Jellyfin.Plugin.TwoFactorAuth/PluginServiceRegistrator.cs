@@ -30,6 +30,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<TotpService>();
         serviceCollection.AddSingleton<EmailOtpService>();
         // [v2.5.11] (#71) self-service password recovery by email.
+        serviceCollection.AddSingleton<SmsGateway>();
+        serviceCollection.AddSingleton<RecoveryChannels>();
         serviceCollection.AddSingleton<PasswordResetService>();
         serviceCollection.AddSingleton<DeviceTokenService>();
         serviceCollection.AddSingleton<DevicePairingService>();

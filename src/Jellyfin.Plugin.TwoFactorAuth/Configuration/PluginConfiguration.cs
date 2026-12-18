@@ -1,10 +1,33 @@
+using System.Collections.Immutable;
 using System.Xml.Serialization;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Configuration;
 
+public enum PasswordRecoverySecondChannel
+{
+    Off,
+    WhenAvailable,
+    Required,
+}
+
 public class UserEmailEntry
 {
+    // Reset links are process-local. Replacing the mailbox invalidates
+    // outstanding links even if the original address is later restored.
+    internal Guid Version { get; set; } = Guid.NewGuid();
+
+    // SMTP permits case-sensitive local parts. Only the domain folds case.
+    internal static bool SameMailbox(string? a, string? b)
+    {
+        if (a is null || b is null) return a == b;
+        var ia = a.LastIndexOf('@');
+        var ib = b.LastIndexOf('@');
+        if (ia <= 0 || ib <= 0) return string.Equals(a, b, StringComparison.Ordinal);
+        return string.Equals(a[..ia], b[..ib], StringComparison.Ordinal)
+            && string.Equals(a[(ia + 1)..], b[(ib + 1)..], StringComparison.OrdinalIgnoreCase);
+    }
+
     [XmlAttribute("userId")]
     public string UserId { get; set; } = string.Empty;
 
@@ -411,6 +434,39 @@ public class PluginConfiguration : BasePluginConfiguration
     /// link. Default false.</summary>
     public bool EnablePasswordRecovery { get; set; } = false;
 
+    /// <summary>Applies only to emailed reset links, never to sign-in.</summary>
+    public PasswordRecoverySecondChannel PasswordRecoverySecondChannel { get; set; }
+
+    public int RecoveryCodeTtlMinutes { get; set; } = 5;
+
+    public int RecoveryResendSeconds { get; set; } = 60;
+
+    public bool SmsGatewayEnabled { get; set; }
+
+    /// <summary>Use HTTPS. Plain HTTP exposes credentials, numbers and codes
+    /// on the wire. Private targets require AllowPrivateNotificationTargets
+    /// even with TLS. Public targets always require HTTPS.</summary>
+    public string SmsGatewayUrl { get; set; } = string.Empty;
+
+    public string SmsGatewayMethod { get; set; } = "POST";
+
+    /// <summary>One "Name: value" per entry. Store credentials only here.</summary>
+    public string[] SmsGatewayHeaders { get; set; } = Array.Empty<string>();
+
+    /// <summary>Put {phone} and {message} inside quoted JSON strings, or use
+    /// form fields for form POST and GET. Values are escaped before insertion.</summary>
+    public string SmsGatewayBodyTemplate { get; set; } = "{\"phone\":\"{phone}\",\"message\":\"{message}\"}";
+
+    public string SmsGatewayContentType { get; set; } = "application/json";
+
+    public string SmsMessageTemplate { get; set; } = "{server} verification code: {code}. Expires in {minutes} minutes.";
+
+    public int SmsPerPhonePerDay { get; set; } = 5;
+
+    public int SmsGlobalPerDay { get; set; } = 100;
+
+    public int SmsPerResetToken { get; set; } = 3;
+
     /// <summary>[v2.5.12] (issue #80, ZEROX7): when the plugin's own email
     /// password recovery is enabled, also hide Jellyfin's built-in "Forgot
     /// password?" link on the login page so users see only one recovery flow.
@@ -508,20 +564,39 @@ public class PluginConfiguration : BasePluginConfiguration
     // serializes plugin config as XML and XmlSerializer cannot handle Dictionary.
     public List<UserEmailEntry> UserEmails { get; set; } = new();
 
-    public string? GetUserEmail(string userId)
+    // A request can span both the creation and removal of a mailbox.
+    // Track empty slots in memory for the lifetime of those requests.
+    internal ImmutableDictionary<string, Guid> EmptyMailboxVersions { get; set; }
+        = ImmutableDictionary.Create<string, Guid>(StringComparer.OrdinalIgnoreCase);
+
+    internal (string Email, Guid Version) MailboxSnapshot(string userId)
     {
-        var match = UserEmails.FirstOrDefault(e =>
-            string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
-        return match?.Email;
+        var entry = FindUserEmail(userId);
+        return (entry?.Email ?? string.Empty, entry?.Version ?? EmptyMailboxVersions.GetValueOrDefault(userId));
     }
+
+    internal UserEmailEntry? FindUserEmail(string userId)
+        => UserEmails.FirstOrDefault(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
+
+    public string? GetUserEmail(string userId) => FindUserEmail(userId)?.Email;
 
     public void SetUserEmail(string userId, string? email)
     {
-        UserEmails.RemoveAll(e => string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase));
+        if (UserEmailEntry.SameMailbox(GetUserEmail(userId), email)) return;
+        // Concurrent readers must see either complete list, never the gap
+        // between deleting the old mailbox and inserting its replacement.
+        var updated = UserEmails.Where(e => !string.Equals(e.UserId, userId, StringComparison.OrdinalIgnoreCase)).ToList();
         if (!string.IsNullOrEmpty(email))
         {
-            UserEmails.Add(new UserEmailEntry { UserId = userId, Email = email });
+            updated.Add(new UserEmailEntry { UserId = userId, Email = email });
+            EmptyMailboxVersions = EmptyMailboxVersions.Remove(userId);
         }
+        else
+        {
+            EmptyMailboxVersions = EmptyMailboxVersions.SetItem(userId, Guid.NewGuid());
+        }
+
+        UserEmails = updated;
     }
 
     // What appears in authenticator apps (issuer field of otpauth:// URI).

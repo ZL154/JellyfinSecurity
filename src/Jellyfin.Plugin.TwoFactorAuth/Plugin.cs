@@ -49,9 +49,16 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     public static Plugin? Instance { get; private set; }
 
+    // Serialize mailbox writes with configuration replacement. Never wait
+    // for user-store operations or password verification under this lock.
+    internal static object MailboxLock { get; } = new();
+
     /// <summary>[#351] Where automatic GeoIP updates keep the downloaded
     /// databases: the "geoip" folder inside the plugin's data folder.</summary>
     public string GeoIpDownloadDirectory => GeoIpDownloadService.DirectoryFor(ApplicationPaths);
+
+    internal IAuthenticationProvider? FindPasswordProvider(User user)
+        => CodeAfterPasswordMiddleware.FindPasswordProvider(_appHost, user);
 
     /// <summary>Checks whether the blank-password gate and the current provider
     /// assignment rule out ordinary password sign-in for this resolved account.</summary>
@@ -126,28 +133,55 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// </summary>
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
     {
-        var before = Configuration;
-        if (configuration is PluginConfiguration incoming)
+        ArgumentNullException.ThrowIfNull(configuration);
+        var incoming = (PluginConfiguration)configuration;
+        // [#345] Inspect the exact object Jellyfin materialized before applying it.
+        if (Configuration.PasskeysEnabled && !incoming.PasskeysEnabled)
         {
-            // [#345] Inspect the exact object Jellyfin materialized, before secrets
-            // or live configuration are changed. No competing parse of the body.
-            if (Configuration.PasskeysEnabled && !incoming.PasskeysEnabled)
-            {
-                _appHost.Resolve<PasskeyDisableGuard>()
-                    .EnsureCanApplyAsync(Configuration, incoming).GetAwaiter().GetResult();
-            }
-            ConfigSecrets.KeepSaved(incoming, Configuration);
-            RetireLinksOfChangedProviders(incoming);
+            _appHost.Resolve<PasskeyDisableGuard>()
+                .EnsureCanApplyAsync(Configuration, incoming).GetAwaiter().GetResult();
         }
+        ConfigSecrets.KeepSaved(incoming, Configuration);
+        RetireLinksOfChangedProviders(incoming);
 
-        base.UpdateConfiguration(configuration);
+        PluginConfiguration before;
+        lock (MailboxLock)
+        {
+            before = Configuration;
+            ReconcileMailboxVersions(before, incoming);
+
+            // Jellyfin publishes before writing. If the write fails, the new
+            // values stay in memory until the next successful save.
+            base.UpdateConfiguration(incoming);
+        }
 
         // [#351] Turning automatic GeoIP updates on, or a detector on while
         // they are on, downloads what is missing now instead of at the next
         // scheduled run.
-        if (configuration is PluginConfiguration saved && GeoIpDownloadService.ShouldRunAfterSave(before, saved))
+        if (GeoIpDownloadService.ShouldRunAfterSave(before, incoming))
         {
             QueueGeoIpUpdate();
+        }
+    }
+
+    // Called under MailboxLock for both admin saves and imports.
+    internal static void ReconcileMailboxVersions(PluginConfiguration before, PluginConfiguration replacement)
+    {
+        // Only the same account and mailbox retain outstanding reset links.
+        var previous = before.UserEmails.ToLookup(entry => entry.UserId, StringComparer.OrdinalIgnoreCase);
+        var empty = before.EmptyMailboxVersions;
+        var retained = replacement.UserEmails.Select(entry => entry.UserId)
+            .Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var removed in previous.Where(group => !string.IsNullOrEmpty(group.Key) && !retained.Contains(group.Key)))
+        {
+            empty = empty.SetItem(removed.Key, Guid.NewGuid());
+        }
+        replacement.EmptyMailboxVersions = empty.RemoveRange(retained);
+        foreach (var mailbox in replacement.UserEmails)
+        {
+            var existing = previous[mailbox.UserId].FirstOrDefault();
+            mailbox.Version = existing != null && UserEmailEntry.SameMailbox(existing.Email, mailbox.Email)
+                ? existing.Version : Guid.NewGuid();
         }
     }
 

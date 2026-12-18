@@ -194,6 +194,10 @@ public class EmailOtpService
 
         public string ChatId { get; init; } = string.Empty;
 
+        public Guid Version { get; init; }
+
+        public bool Proven { get; init; }
+
         public DateTime ExpiresAt { get; init; }
 
         private int _failedAttempts;
@@ -213,7 +217,10 @@ public class EmailOtpService
     /// a user who reads it back controls the chat. Shares the OTP rate limit so
     /// it can't be used to spam a chat. Returns the plaintext (empty when
     /// rate-limited).</summary>
-    public string GenerateTelegramLinkCode(Guid userId, string chatId)
+    public string GenerateTelegramLinkCode(Guid userId, string chatId, Guid version = default)
+        => GenerateTelegramLinkCode(userId, chatId, version, proven: false);
+
+    internal string GenerateTelegramLinkCode(Guid userId, string chatId, Guid version, bool proven)
     {
         CleanupExpired();
         if (!CheckRateLimit(userId))
@@ -227,6 +234,8 @@ public class EmailOtpService
         {
             CodeHash = HashOtp(code),
             ChatId = chatId,
+            Version = version,
+            Proven = proven,
             ExpiresAt = DateTime.UtcNow.AddSeconds(300),
         };
         RecordSend(userId, DateTime.UtcNow);
@@ -239,12 +248,19 @@ public class EmailOtpService
     /// The pending link is dropped after <see cref="TelegramLinkMaxAttempts"/>
     /// wrong codes.</summary>
     public string? ConfirmTelegramLinkCode(Guid userId, string code)
+        => ConsumeTelegramLink(userId, code).ChatId;
+
+    internal readonly record struct TelegramLink(string? ChatId, Guid Version, bool Proven, bool Restart);
+
+    internal TelegramLink ConsumeTelegramLink(Guid userId, string code)
     {
-        if (!_telegramLinkCodes.TryGetValue(userId, out var entry)) return null;
-        if (DateTime.UtcNow > entry.ExpiresAt)
+        if (!_telegramLinkCodes.TryGetValue(userId, out var entry)) return default;
+        var pending = new KeyValuePair<Guid, TelegramLinkPending>(userId, entry);
+        var restart = !entry.Proven && _configAccessor()?.PasswordRecoverySecondChannel != Configuration.PasswordRecoverySecondChannel.Off;
+        if (restart || DateTime.UtcNow > entry.ExpiresAt)
         {
-            _telegramLinkCodes.TryRemove(userId, out _);
-            return null;
+            _telegramLinkCodes.TryRemove(pending);
+            return new TelegramLink(null, default, false, restart);
         }
 
         var submitted = HashOtp(code ?? string.Empty);
@@ -253,13 +269,15 @@ public class EmailOtpService
             // Removes this entry only, never a newer one issued meanwhile.
             if (entry.RecordFailure() >= TelegramLinkMaxAttempts)
             {
-                _telegramLinkCodes.TryRemove(new KeyValuePair<Guid, TelegramLinkPending>(userId, entry));
+                _telegramLinkCodes.TryRemove(pending);
             }
 
-            return null;
+            return default;
         }
 
-        return _telegramLinkCodes.TryRemove(userId, out var confirmed) ? confirmed.ChatId : null;
+        return _telegramLinkCodes.TryRemove(pending)
+            ? new TelegramLink(entry.ChatId, entry.Version, entry.Proven, false)
+            : default;
     }
 
     /// <summary>

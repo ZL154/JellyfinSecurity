@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.TwoFactorAuth.Configuration;
+using Jellyfin.Plugin.TwoFactorAuth.Models;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using Microsoft.Extensions.Logging;
@@ -39,21 +42,40 @@ public class PasswordResetService
 
     // tokenHash(hex) -> entry.
     private readonly ConcurrentDictionary<string, Entry> _tokens = new(StringComparer.Ordinal);
+    // Fixed for the lifetime of the service. Colliding accounts queue on
+    // the same stripe, always acquired before the individual link gate.
+    private readonly SemaphoreSlim[] _completions = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly RateLimiter _ipLimiter = new();
     private readonly RateLimiter _idLimiter = new();
 
-    public PasswordResetService(IUserManager userManager, ISessionManager sessionManager, EmailOtpService email, ILogger<PasswordResetService> logger)
+    private readonly RecoveryChannels? _channels;
+
+    public PasswordResetService(IUserManager userManager, ISessionManager sessionManager, EmailOtpService email,
+        ILogger<PasswordResetService> logger, RecoveryChannels? channels = null)
     {
         _userManager = userManager;
         _sessionManager = sessionManager;
         _email = email;
         _logger = logger;
+        _channels = channels;
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable",
+        Justification = "Only asynchronous waits, no native wait handle. Disposing at removal would race queued requests.")]
     private sealed class Entry
     {
         public Guid UserId;
-        public DateTime ExpiresAt;
+        public DateTimeOffset ExpiresAt;
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public bool Required;
+        public Guid MailboxVersion;
+        public Proof? VerifiedEnrollment;
+        public byte[]? CompletionHash;
+        public Proof? Target;
+        public DeliveryCode? Challenge;
+        public int Failures;
+        public int SmsCount;
+        public DateTimeOffset NextSend;
     }
 
     /// <summary>True only when the admin enabled recovery AND SMTP is configured.
@@ -98,14 +120,16 @@ public class PasswordResetService
             }
 
             var cfg = Plugin.Instance?.Configuration;
-            var email = cfg?.GetUserEmail(user.Id.ToString("N"));
+            var mailbox = cfg?.FindUserEmail(user.Id.ToString("N"));
+            var email = mailbox?.Email;
             if (string.IsNullOrWhiteSpace(email))
             {
                 _logger.LogInformation("[2FA] Password-reset requested for {User} but no email is on file — skipping.", user.Username);
                 return;
             }
 
-            var raw = IssueToken(user.Id);
+            var raw = IssueToken(user.Id, mailbox!.Version);
+            if (await DescribeAsync(raw).ConfigureAwait(false) is null) return;
 
             // [#318] The email and the page it links to are in the account
             // owner's language, whoever asked for the reset.
@@ -134,56 +158,208 @@ public class PasswordResetService
             return false;
         }
 
-        return _tokens.TryGetValue(Hash(rawToken), out var e) && e.ExpiresAt > DateTime.UtcNow;
+        return _tokens.TryGetValue(Hash(rawToken), out var e) && e.ExpiresAt > Now
+            && e.MailboxVersion == MailboxVersion(e.UserId);
     }
 
-    /// <summary>Complete a reset: set the new password and consume the token.
-    /// Returns false on an invalid/expired token or unknown user.</summary>
-    public async Task<bool> CompleteResetAsync(string? rawToken, string newPassword)
+    private DateTimeOffset Now => _channels?.Now ?? DateTimeOffset.UtcNow;
+
+    internal readonly record struct Options(bool Required, bool Sms, bool Telegram, bool Totp);
+
+    private sealed record Proof(string Method, string Binding, Guid Version = default)
     {
-        if (!IsEnabled() || string.IsNullOrWhiteSpace(rawToken) || string.IsNullOrEmpty(newPassword))
+        internal static Proof? For(string? method, UserTwoFactorData? data)
         {
-            return false;
+            if (data is null) return null;
+            return method switch
+            {
+                "sms" when RecoveryChannels.HasPhone(data) =>
+                    new Proof(method, Hash(data.RecoveryPhone + ":" + data.RecoveryPhoneVerifiedAt!.Value.Ticks.ToString(CultureInfo.InvariantCulture)), data.RecoveryPhoneVersion),
+                "telegram" when RecoveryChannels.IsPrivateChat(data.TelegramChatId) =>
+                    new Proof(method, Hash(data.TelegramChatId), data.TelegramVersion),
+                "totp" when data.TotpEnabled && data.TotpVerified && !string.IsNullOrEmpty(data.EncryptedTotpSecret) =>
+                    new Proof(method, Hash(data.EncryptedTotpSecret)),
+                _ => null,
+            };
         }
+    }
 
-        // Single-use: taking the token out is the check, so of two submits of
-        // the same link only the one that removed it goes on.
-        if (!_tokens.TryRemove(Hash(rawToken), out var e) || e.ExpiresAt <= DateTime.UtcNow)
-        {
-            return false;
-        }
-
-        var user = _userManager.GetUserById(e.UserId);
-        if (user is null)
-        {
-            return false;
-        }
-
-        await _userManager.ChangePassword(user.Id, newPassword).ConfigureAwait(false);
-
-        // SECURITY: a reset is how someone who suspects their password is known
-        // takes the account back, so every session the old password opened ends
-        // here, as it does when Jellyfin's own password change completes. The
-        // reset page signs nobody in, so there is no current token to keep.
+    // Recheck under the token lock on every action, including direct Complete.
+    // A removed factor, disabled gateway or failed delivery must never make a
+    // link that needed a proof usable with email alone.
+    private async Task<T> WithTokenAsync<T>(string? token, T invalid,
+        Func<Entry, PluginConfiguration, UserTwoFactorData?, Task<T>> action)
+    {
+        if (token is not { Length: TokenBytes * 2 } || !IsEnabled()) return invalid;
+        var key = Hash(token);
+        if (!_tokens.TryGetValue(key, out var entry)) return invalid;
+        await entry.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await _sessionManager.RevokeUserTokens(user.Id, null!).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "[2FA] Password reset for {User} completed, but its existing sessions could not be signed out", user.Username);
-        }
+            var config = Plugin.Instance?.Configuration;
+            if (config is null || !IsEnabled() || !_tokens.ContainsKey(key) || entry.ExpiresAt <= Now) return invalid;
+            if (entry.MailboxVersion != MailboxVersion(entry.UserId))
+            {
+                _tokens.TryRemove(key, out _);
+                return invalid;
+            }
+            UserTwoFactorData? data = null;
+            if (config.PasswordRecoverySecondChannel != PasswordRecoverySecondChannel.Off || entry.Required)
+            {
+                if (_channels is null) return invalid;
+                try
+                {
+                    data = await _channels.ReadAsync(entry.UserId).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    _tokens.TryRemove(key, out _);
+                    _logger.LogWarning("Could not read the recovery factors. Reset link invalidated.");
+                    return invalid;
+                }
 
-        _logger.LogInformation("[2FA] Password reset completed for {User}; existing sessions signed out", user.Username);
-        return true;
+                if (data.UserId != entry.UserId) return invalid;
+                entry.Required |= config.PasswordRecoverySecondChannel != PasswordRecoverySecondChannel.WhenAvailable
+                    || RecoveryChannels.HasPhone(data) || !string.IsNullOrWhiteSpace(data.TelegramChatId)
+                    || (data.TotpEnabled && data.TotpVerified);
+                if (entry.VerifiedEnrollment is { } proof && Proof.For(proof.Method, data) != proof)
+                {
+                    entry.VerifiedEnrollment = null;
+                    entry.CompletionHash = null;
+                }
+            }
+
+            if (entry.ExpiresAt <= Now) return invalid;
+            var result = await action(entry, config, data).ConfigureAwait(false);
+            if (entry.Failures >= 5) _tokens.TryRemove(key, out _);
+            return entry.ExpiresAt <= Now ? invalid : result;
+        }
+        finally
+        {
+            entry.Gate.Release();
+        }
     }
+
+    internal Task<Options?> DescribeAsync(string? token)
+        => WithTokenAsync<Options?>(token, null, (entry, config, data) =>
+            Task.FromResult<Options?>(new Options(entry.Required,
+                config.SmsGatewayEnabled && Proof.For("sms", data) != null,
+                !string.IsNullOrWhiteSpace(config.TelegramBotToken) && Proof.For("telegram", data) != null,
+                Proof.For("totp", data) != null)));
+
+    internal Task<Delivery?> SendAsync(string? token, string method)
+        => WithTokenAsync<Delivery?>(token, null, async (entry, config, data) =>
+        {
+            if (method is not ("sms" or "telegram")
+                || Proof.For(method, data) is not { } target) return null;
+            if (entry.NextSend > Now) return Delivery.Limited((int)Math.Ceiling((entry.NextSend - Now).TotalSeconds));
+            if (method == "sms" && entry.SmsCount >= config.SmsPerResetToken)
+                return Delivery.Limited((int)Math.Ceiling((entry.ExpiresAt - Now).TotalSeconds));
+
+            if (method == "sms") entry.SmsCount++;
+            entry.NextSend = Now.AddSeconds(RecoveryChannels.Cooldown(config));
+            var minutes = RecoveryChannels.Minutes(config);
+            var code = DeliveryCode.Generate();
+            var result = await _channels!.SendAsync(config, data!, method, code).ConfigureAwait(false);
+            if (result.Sent)
+            {
+                var now = Now;
+                var expires = now.AddMinutes(minutes);
+                entry.Challenge = new DeliveryCode(code, expires);
+                entry.Target = target;
+                var deadline = expires < entry.ExpiresAt ? expires : entry.ExpiresAt;
+                return result with
+                {
+                    ExpiresInMinutes = minutes,
+                    ExpiresInSeconds = Math.Max(0, (int)(deadline - now).TotalSeconds),
+                    ResendAfterSeconds = Math.Max(0, (int)Math.Ceiling((entry.NextSend - now).TotalSeconds)),
+                };
+            }
+            return result;
+        });
+
+    internal Task<string?> VerifyAsync(string? token, string? method, string? code)
+        => WithTokenAsync<string?>(token, null, async (entry, _, data) =>
+        {
+            if (!entry.Required) return null;
+            var target = Proof.For(method, data);
+            var valid = target != null && (method == "totp"
+                ? await _channels!.VerifyTotpAsync(data!, code).ConfigureAwait(false)
+                : target == entry.Target && entry.Challenge?.Matches(code, Now) == true);
+            if (!valid)
+            {
+                entry.Failures++;
+                return null;
+            }
+
+            // Only the client that supplied the code learns this capability.
+            // Reverification after a reload replaces the previous grant.
+            entry.Challenge = null;
+            entry.VerifiedEnrollment = target;
+            var grant = GenerateToken();
+            entry.CompletionHash = SHA256.HashData(Encoding.UTF8.GetBytes(grant));
+            return grant;
+        });
+
+    private static bool Authorized(Entry entry, string? grant)
+        => !entry.Required || (entry.VerifiedEnrollment != null && entry.CompletionHash != null
+            && grant is { Length: TokenBytes * 2 }
+            && CryptographicOperations.FixedTimeEquals(entry.CompletionHash, SHA256.HashData(Encoding.UTF8.GetBytes(grant))));
+
+    /// <summary>Serialize different links for the same user, checking the
+    /// proof and mailbox again after any preceding completion finishes.</summary>
+    public async Task<bool> CompleteResetAsync(string? rawToken, string newPassword, string? completionToken = null)
+    {
+        if (rawToken is not { Length: TokenBytes * 2 } || string.IsNullOrEmpty(newPassword)) return false;
+        var key = Hash(rawToken);
+        if (!_tokens.TryGetValue(key, out var entry)) return false;
+        var gate = _completions[(uint)entry.UserId.GetHashCode() % _completions.Length];
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var consumed = await WithTokenAsync(rawToken, false, (current, _, _) =>
+                Task.FromResult(Authorized(current, completionToken)
+                    && current.MailboxVersion == MailboxVersion(current.UserId)
+                    && _tokens.TryRemove(key, out _))).ConfigureAwait(false);
+            if (!consumed) return false;
+            var user = _userManager.GetUserById(entry.UserId);
+            if (user is null) return false;
+
+            await _userManager.ChangePassword(user.Id, newPassword).ConfigureAwait(false);
+            foreach (var pending in _tokens)
+            {
+                if (pending.Value.UserId == user.Id) _tokens.TryRemove(pending);
+            }
+
+            try
+            {
+                await _sessionManager.RevokeUserTokens(user.Id, null!).ConfigureAwait(false);
+                _logger.LogInformation("[2FA] Password reset completed for {UserId}, existing sessions signed out", user.Id);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[2FA] Password reset completed for {UserId}, revocation failed and sessions may remain active", user.Id);
+            }
+
+            return true;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static Guid MailboxVersion(Guid id)
+        => Plugin.Instance?.Configuration.FindUserEmail(id.ToString("N"))?.Version ?? Guid.Empty;
 
     /// <summary>Mints a reset token for <paramref name="userId"/> and returns
     /// the raw value that goes in the link. Only its hash is kept.</summary>
-    internal string IssueToken(Guid userId)
+    internal string IssueToken(Guid userId) => IssueToken(userId, MailboxVersion(userId));
+
+    private string IssueToken(Guid userId, Guid version)
     {
         var raw = GenerateToken();
-        _tokens[Hash(raw)] = new Entry { UserId = userId, ExpiresAt = DateTime.UtcNow.AddMinutes(TokenTtlMinutes) };
+        _tokens[Hash(raw)] = new Entry { UserId = userId, MailboxVersion = version, ExpiresAt = Now.AddMinutes(TokenTtlMinutes) };
         PruneExpired();
         return raw;
     }
@@ -232,7 +408,7 @@ public class PasswordResetService
             return;
         }
 
-        var now = DateTime.UtcNow;
+        var now = Now;
         foreach (var kv in _tokens)
         {
             if (kv.Value.ExpiresAt <= now)

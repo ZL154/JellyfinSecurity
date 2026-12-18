@@ -32,6 +32,17 @@ public class UserTwoFactorData
     /// global admin alert chat, so a code reaches only its owner.</summary>
     public string TelegramChatId { get; set; } = string.Empty;
 
+    /// <summary>Populated together only after confirming an SMS challenge.</summary>
+    public string RecoveryPhone { get; set; } = string.Empty;
+
+    public DateTime? RecoveryPhoneVerifiedAt { get; set; }
+
+    // New identifiers on each enrollment and restore prevent old challenges
+    // from becoming valid again when a destination is reused.
+    public Guid RecoveryPhoneVersion { get; set; }
+
+    public Guid TelegramVersion { get; set; }
+
     public List<TrustedDevice> TrustedDevices { get; set; } = new();
 
     public List<string> RegisteredDeviceIds { get; set; } = new();

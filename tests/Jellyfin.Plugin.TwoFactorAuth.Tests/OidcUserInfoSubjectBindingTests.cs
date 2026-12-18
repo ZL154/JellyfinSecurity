@@ -4,13 +4,18 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Models;
 using Jellyfin.Plugin.TwoFactorAuth.Services;
 using Jellyfin.Plugin.TwoFactorAuth.Tests.Helpers;
+using MediaBrowser.Common;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
+using MediaBrowser.Model.Serialization;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.IdentityModel.Tokens;
 using NSubstitute;
@@ -30,6 +35,7 @@ namespace Jellyfin.Plugin.TwoFactorAuth.Tests;
 /// allowed group" means it was ignored, "No Jellyfin user matched" means it
 /// was merged and sign-in went on to account resolution (no account exists in
 /// the empty store).</summary>
+[Collection("OIDC provider links")]
 public sealed class OidcUserInfoSubjectBindingTests : IDisposable
 {
     private const string Base = "https://10.0.0.5";
@@ -48,6 +54,8 @@ public sealed class OidcUserInfoSubjectBindingTests : IDisposable
     private const string UserInfoMismatch = "the userinfo response does not match the id token";
 
     private readonly string _sandbox;
+    private readonly IApplicationPaths _paths;
+    private readonly ILogger<OidcService> _log = Substitute.For<ILogger<OidcService>>();
     private readonly UserTwoFactorStore _store;
     private readonly IUserManager _users = Substitute.For<IUserManager>();
     private readonly StubIdp _idp;
@@ -69,15 +77,15 @@ public sealed class OidcUserInfoSubjectBindingTests : IDisposable
 
     public OidcUserInfoSubjectBindingTests()
     {
-        IApplicationPaths paths = TestApplicationPaths.Create(out _sandbox);
-        _store = new UserTwoFactorStore(paths, Substitute.For<IServiceProvider>());
+        _paths = TestApplicationPaths.Create(out _sandbox);
+        _store = new UserTwoFactorStore(_paths, Substitute.For<IServiceProvider>());
         _key = new RsaSecurityKey(_rsa) { KeyId = "k1" };
         _idp = new StubIdp(BuildJwks(_rsa));
         _http = new HttpClient(_idp);
         _oidc = new OidcService(
             _store,
             _users,
-            NullLogger<OidcService>.Instance,
+            _log,
             Substitute.For<IProviderManager>(),
             Substitute.For<IServerConfigurationManager>(),
             Substitute.For<ILibraryManager>(),
@@ -91,6 +99,106 @@ public sealed class OidcUserInfoSubjectBindingTests : IDisposable
         _rsa.Dispose();
         _store.Dispose();
         Directory.Delete(_sandbox, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(false, PasswordRecoverySecondChannel.Off, "linked")]
+    [InlineData(true, PasswordRecoverySecondChannel.Off, "linked")]
+    [InlineData(false, PasswordRecoverySecondChannel.WhenAvailable, "linked")]
+    [InlineData(true, PasswordRecoverySecondChannel.WhenAvailable, "linked")]
+    [InlineData(false, PasswordRecoverySecondChannel.Required, "linked")]
+    [InlineData(true, PasswordRecoverySecondChannel.Required, "linked")]
+    [InlineData(false, PasswordRecoverySecondChannel.Required, "occupied")]
+    [InlineData(true, PasswordRecoverySecondChannel.Required, "occupied")]
+    [InlineData(false, PasswordRecoverySecondChannel.Required, "firstLink")]
+    [InlineData(true, PasswordRecoverySecondChannel.Required, "firstLink")]
+    [InlineData(false, PasswordRecoverySecondChannel.Required, "new")]
+    [InlineData(true, PasswordRecoverySecondChannel.Required, "new")]
+    [InlineData(true, PasswordRecoverySecondChannel.Off, "writeFailure")]
+    public async Task Recovery_policy_protects_existing_mailboxes_during_sign_in(
+        bool native, PasswordRecoverySecondChannel policy, string account)
+    {
+        var previous = Plugin.Instance;
+        try
+        {
+            var serializer = Substitute.For<IXmlSerializer>();
+            serializer.DeserializeFromFile(typeof(PluginConfiguration), Arg.Any<string>()).Returns(new PluginConfiguration());
+            var config = new Plugin(_paths, serializer, Substitute.For<IApplicationHost>(), NullLogger<Plugin>.Instance).Configuration;
+            config.PasswordRecoverySecondChannel = policy;
+            config.OidcProviders.Add(_provider);
+            var user = new User("alice", "provider", "reset");
+            var key = user.Id.ToString("N");
+            _users.GetUserById(user.Id).Returns(user);
+            if (account == "new")
+            {
+                _provider.AutoCreateUsers = true;
+                _users.CreateUserAsync(user.Username).Returns(user);
+            }
+            else if (account == "firstLink")
+            {
+                _provider.LinkExistingUsersByUsername = true;
+                _users.GetUserByName(user.Username).Returns(user);
+            }
+            else
+            {
+                await _store.MutateAsync(user.Id, row => row.SsoLinks.Add(new()
+                {
+                    ProviderId = _provider.Id,
+                    Issuer = Issuer,
+                    Subject = Subject,
+                }));
+                if (account == "occupied") config.SetUserEmail(key, "prior@example.test");
+            }
+
+            if (account == "writeFailure")
+            {
+                serializer.When(s => s.SerializeToFile(Arg.Any<object>(), Arg.Any<string>()))
+                    .Do(_ => throw new IOException("Synthetic auto-fill failure"));
+            }
+
+            _idp.UserInfoBody = """
+                {"sub":"alice-sub","groups":["jf-users"],"preferred_username":"alice",
+                 "email":"verified@example.test","email_verified":true}
+                """;
+            var result = native
+                ? await _oidc.ExchangeIdTokenAsync(_provider, SignIdToken(Subject, atHash: null), AccessToken)
+                : await RunCodeFlowAsync();
+
+            Assert.True(result.Success, result.Error);
+            Assert.Equal(user.Id, result.UserId);
+            var link = Assert.Single((await _store.GetUserDataAsync(user.Id)).SsoLinks);
+            Assert.Equal(Subject, link.Subject);
+            Assert.Equal("verified@example.test", link.Email);
+            var fill = account == "new" || policy == PasswordRecoverySecondChannel.Off;
+            if (account == "writeFailure")
+            {
+                serializer.Received(1).SerializeToFile(Arg.Any<object>(), Arg.Any<string>());
+                Assert.Null(config.GetUserEmail(key));
+            }
+            else
+            {
+                Assert.Equal(account == "occupied" ? "prior@example.test" : fill ? "verified@example.test" : null,
+                    config.GetUserEmail(key));
+            }
+            var skips = _log.ReceivedCalls().Where(c => c.GetMethodInfo().Name == "Log")
+                .Select(c => c.GetArguments())
+                .Where(args => args[2]!.ToString()!.Contains("password recovery second check", StringComparison.Ordinal));
+            if (fill || account == "occupied")
+            {
+                Assert.Empty(skips);
+            }
+            else
+            {
+                var entry = Assert.Single(skips);
+                Assert.Equal(LogLevel.Information, entry[0]);
+                Assert.Equal("OIDC email auto-fill skipped for alice: the password recovery second check is on, so the email must be set on the account page.",
+                    entry[2]!.ToString());
+            }
+        }
+        finally
+        {
+            typeof(Plugin).GetProperty(nameof(Plugin.Instance))!.SetValue(null, previous);
+        }
     }
 
     // ---- browser code flow: tokens come from our own token request ----
