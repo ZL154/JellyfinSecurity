@@ -54,6 +54,14 @@
          plaintext to a server expecting an SSL ClientHello. Microsoft has
          officially deprecated SmtpClient for SMTPS and recommends MailKit. -->
     <PackageReference Include="MailKit" Version="4.18.2" />
+    <!-- Microsoft.IdentityModel.Tokens 8.23.0 asks for Microsoft.Bcl.Cryptography
+         10.0.2. Versions 10.0.0 through 10.0.15 carry GHSA-jhxf-6qff-p2jg
+         (CVE-2026-128145). On net9, Pkcs brings the patched DLL into the
+         10.11 zip. On net10, Pkcs has no such dependency, so pin it directly
+         to keep the Jellyfin 12 restore from failing with NU1903 under
+         TreatWarningsAsErrors. The 12 zip uses the server's .NET runtime
+         for these APIs and does not bundle this DLL. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <!-- Added in #275: MimeKit 4.18.1 (MailKit's dependency) only asked for
          System.Security.Cryptography.Pkcs 10.0.0, and 10.0.0 to 10.0.12 carry
          two .NET denial-of-service advisories published on 2026-10-13
@@ -67,7 +75,7 @@
          packages by default on net10, so an advisory against the version in
          use stops the Jellyfin 12 restore at NU1902 or NU1903 under
          TreatWarningsAsErrors. -->
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
     <PackageReference Include="Fido2" Version="4.3.1" />
     <!-- Fido2 4.3.1 only asks for System.Formats.Cbor 9.0.0, which carries
          CVE-2026-118747 (GHSA-vmv3-wvjp-wqpj, fixed in 9.0.24 and 10.0.15).
