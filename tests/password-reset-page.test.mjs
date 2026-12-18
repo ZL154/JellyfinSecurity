@@ -95,6 +95,8 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
         shown: id => el(id).style.display !== 'none',
         click: async id => { el(id).handlers.click(); await settle(); },
         advance: async seconds => { now += seconds * 1000; for (const fn of [...intervals.values()]) fn(); await settle(); },
+        // Time that passes with no tick, as in a tab in the background.
+        skip: seconds => { now += seconds * 1000; },
         submit: async (p1, p2) => {
             el('pw1').value = p1; el('pw2').value = p2;
             el('submit').handlers.click();
@@ -518,15 +520,6 @@ test('the way back goes once the code is replaced, its method is lost or it was 
     await p.click('backToCode');
     assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_telegram']);
 
-    // Replaced by nothing: the server drops the earlier code before a send that fails.
-    p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [{status: 503, body: {}}]}});
-    await p.click('sendSms');
-    await p.click('otherMethod');
-    await p.advance(60);
-    await p.click('sendTelegram');
-    assert.equal(p.el('msg').textContent, french['tfa.pwreset.send_failed']);
-    assert.equal(p.shown('backToCode'), false);
-
     // Lost: the link stopped offering SMS.
     p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [SENT], SendTelegram: [{status: 400, body: {}}]}});
     await p.click('sendSms');
@@ -548,6 +541,99 @@ test('the way back goes once the code is replaced, its method is lost or it was 
     assert.equal(p.el('msg').textContent, french['tfa.pwreset.verify_again']);
     assert.equal(p.shown('methods'), true, 'the next check starts from the list');
     assert.equal(p.shown('codeStep'), false);
+    assert.equal(p.shown('backToCode'), false);
+});
+
+test('a send that is refused or fails keeps the way back to the code delivered last, and that code still verifies', async () => {
+    // [label, the action that fails, its answer, the message it shows]
+    const failures = [
+        ['the daily limit of the number', 'SendSms', {status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 86340}}, 'send_wait'],
+        ['a limit on the other channel', 'SendTelegram', {status: 429, body: {}}, 'send_limited'],
+        ['a delivery failure', 'SendSms', {status: 503, body: {message: 'Unable to send a verification code.'}}, 'send_failed'],
+        ['a gateway error page', 'SendTelegram', {status: 502, body: undefined}, 'send_failed'],
+        ['no answer', 'SendSms', 'network', 'error_network'],
+    ];
+    for (const [label, action, failure, key] of failures) {
+        const answers = {SendSms: [SENT], SendTelegram: [], Verify: [{verified: true, completionToken: PROOF}]};
+        answers[action].push(failure);
+        const p = await openPage({validate: [STEP], answers});
+        await p.click('sendSms');
+        await p.click('otherMethod');
+        await p.advance(60);
+        await p.click(action === 'SendSms' ? 'sendSms' : 'sendTelegram');
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.' + key], label);
+        assert.equal(p.shown('backToCode'), true, `${label}: the code delivered last still holds`);
+        await p.click('backToCode');
+        assert.equal(p.shown('codeStep'), true, label);
+        assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms'], label);
+        p.el('code').value = '123456';
+        await p.click('verifyCode');
+        assert.deepEqual(p.sent('Verify').map(r => r.body), [{Token: 'abc123', Method: 'sms', Code: '123456'}], label);
+        assert.equal(p.shown('form'), true, `${label}: the first code verifies`);
+        assert.equal(p.sent('SendSms').length + p.sent('SendTelegram').length, 2, `${label}: no third send`);
+    }
+});
+
+test('the way back ends a little before the code it leads to expires', async () => {
+    const p = await openPage({validate: [STEP], answers: {SendSms: [SENT]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    // The code lasts 5 minutes, and the way back ends 15 seconds sooner.
+    await p.advance(284);
+    assert.equal(p.shown('backToCode'), true);
+    assert.equal(p.intervals.size, 1, 'the clock runs while the list shows the way back');
+    await p.advance(1);
+    assert.equal(p.shown('backToCode'), false);
+    assert.equal(p.intervals.size, 0, 'then the clock stops');
+    // Past the code's lifetime nothing brings it back.
+    await p.advance(16);
+    assert.equal(p.shown('backToCode'), false);
+    assert.equal(p.sent('SendSms').length, 1);
+});
+
+test('a click on the way back once its code expired opens nothing, even when the clock had stopped', async () => {
+    const p = await openPage({validate: [STEP], answers: {SendSms: [SENT]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.advance(60);
+    assert.equal(p.shown('backToCode'), true);
+    // A tab in the background: time passes, and no tick runs.
+    p.skip(300);
+    assert.equal(p.shown('backToCode'), true, 'nothing ticked to hide it');
+    await p.click('backToCode');
+    assert.equal(p.shown('codeStep'), false, 'the stale entry does not open');
+    assert.equal(p.shown('methods'), true);
+    assert.equal(p.shown('backToCode'), false);
+    assert.equal(p.intervals.size, 0);
+    assert.equal(p.requests.length, 2, 'and nothing is sent');
+});
+
+test('a new delivery replaces the way back with its own method and lifetime', async () => {
+    const p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [{...SENT, expiresInMinutes: 10}]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.advance(60);
+    await p.click('sendTelegram');
+    await p.click('otherMethod');
+    // Past the SMS code's lifetime, inside the Telegram code's.
+    await p.advance(300);
+    assert.equal(p.shown('backToCode'), true);
+    await p.click('backToCode');
+    assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_telegram']);
+    await p.click('otherMethod');
+    // Sent at 1:00 for 10 minutes: the way back ends at 10:45.
+    await p.advance(284);
+    assert.equal(p.shown('backToCode'), true);
+    await p.advance(1);
+    assert.equal(p.shown('backToCode'), false);
+});
+
+test('a delivery that does not say how long its code lasts leaves no way back', async () => {
+    const p = await openPage({validate: [STEP], answers: {SendSms: [{sent: true, resendAfterSeconds: 60}]}});
+    await p.click('sendSms');
+    assert.equal(p.shown('codeStep'), true);
+    assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms']);
+    await p.click('otherMethod');
     assert.equal(p.shown('backToCode'), false);
 });
 
