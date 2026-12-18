@@ -926,9 +926,11 @@ test('a test refused over an SMS limit says how long to wait and holds the butto
     await p.click('#btnTestSms');
     assert.equal(p.el('#smsTestResult').textContent, '✗ ' + pt[S + 'sms_test_wait'].replace('{minutes}', '120'));
     assert.equal(button.disabled, true);
-    // A held click sends nothing.
+    // A held click sends nothing, and reads nothing either.
+    const reads = p.reads.config;
     await p.click('#btnTestSms');
     assert.equal(p.calls('POST', SMS_TEST).length, 1);
+    assert.equal(p.reads.config, reads, 'a held click reads nothing');
     // Another number may still fit its own daily limit: the server decides.
     phone.value = '+14155550199';
     await phone.fire('input');
@@ -1077,6 +1079,44 @@ test('a test whose read finds the limits of a refused test stops before its save
     assert.equal(button.disabled, true, 'held, now that the page read 4');
     assert.equal(p.el('#btnSaveSettings').disabled, false);
     assert.equal(p.el(BOXES.headers).readOnly, false);
+});
+
+test('a test held at its limits goes out once a limit box is raised', async () => {
+    const p = adminPage({config: SMS_CONFIG, routes: {[`POST ${SMS_TEST}`]: [REFUSED_FOR_NOW, ACCEPTED]}});
+    await p.openSettings();
+    const button = p.el('#btnTestSms');
+    p.el('#cfgSmsTestPhone').value = '+14155550123';
+    await p.click('#btnTestSms');
+    assert.equal(button.disabled, true, 'refused at 4 and 40');
+    p.el(BOXES.perPhone).value = '9';
+    await p.el(BOXES.perPhone).fire('input');
+    assert.equal(button.disabled, false);
+    await p.click('#btnTestSms');
+    assert.deepEqual(p.calls('POST', CONFIG).map(x => x.body.SmsPerPhonePerDay), [4, 9]);
+    assert.equal(p.calls('POST', SMS_TEST).length, 2, 'the test goes out at the raised limit');
+});
+
+test('settings read again bring the saved limits an emptied box compares as', async () => {
+    let server;
+    const p = adminPage({config: SMS_CONFIG, routes: {
+        [`POST ${SMS_TEST}`]: [REFUSED_FOR_NOW],
+        [`POST ${CONFIG}`]: (body, current) => { server = current; return {status: 200}; },
+    }});
+    await p.openSettings();
+    const button = p.el('#btnTestSms');
+    const type = async (box, value) => { p.el(box).value = value; await p.el(box).fire('input'); };
+    p.el('#cfgSmsTestPhone').value = '+14155550123';
+    await p.click('#btnTestSms');
+    assert.equal(button.disabled, true, 'refused at 4 and 40');
+    // Another admin raises the limit, and the settings are opened again.
+    server.stored = {...server.stored, SmsPerPhonePerDay: 9};
+    await p.openSettings();
+    assert.equal(String(p.el(BOXES.perPhone).value), '9');
+    assert.equal(button.disabled, false);
+    await type(BOXES.perPhone, '');
+    assert.equal(button.disabled, false, 'the next save keeps the 9 the page read, which no refusal holds');
+    await type(BOXES.perPhone, '4');
+    assert.equal(button.disabled, true, 'the refusal still holds its own limits');
 });
 
 test('a limit without a wait keeps the plain text and the button, and a limit set to 0 says so', async () => {

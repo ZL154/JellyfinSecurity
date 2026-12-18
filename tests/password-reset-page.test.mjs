@@ -832,6 +832,31 @@ test('a click on the way back opens nothing once the link no longer offers its m
     assert.equal(p.el('useTotp').disabled, false);
 });
 
+test('a click on the way back whose link check gets no answer keeps the entry closed and says so', async () => {
+    for (const failure of ['network', {status: 503, body: {}}]) {
+        const label = JSON.stringify(failure);
+        const p = await openPage({validate: [STEP, failure], answers: {SendSms: [SENT]}});
+        await p.click('sendSms');
+        await p.click('otherMethod');
+        await p.click('backToCode');
+        assert.equal(p.sent('Validate').length, 2, label);
+        assert.equal(p.shown('verify'), false, label);
+        assert.equal(p.shown('codeStep'), false, `${label}: the entry stays closed`);
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_check_failed'], label);
+    }
+});
+
+test('a click on the way back once the link needs no second check shows the password form alone', async () => {
+    const p = await openPage({validate: [STEP, {...STEP, secondChannelRequired: false}], answers: {SendSms: [SENT]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.click('backToCode');
+    assert.equal(p.sent('Validate').length, 2);
+    assert.equal(p.shown('form'), true);
+    assert.equal(p.shown('verify'), false);
+    assert.equal(p.shown('codeStep'), false, 'the entry stays closed');
+});
+
 // Ported from the short review of the sixth round (R3): near the end of the
 // link the way back led to a code the server would refuse.
 for (const [button, action] of [['sendSms', 'SendSms'], ['sendTelegram', 'SendTelegram']]) {
