@@ -137,6 +137,29 @@ public sealed partial class RecoveryChannelTests
     }
 
     [Fact]
+    public async Task Resend_failure_preserves_four_wrong_attempts_and_the_fifth_invalidates_the_link()
+    {
+        await EnrollAsync();
+        var token = Token();
+        Assert.Equal(200, Status(await Send(token)));
+        var first = _handler.Code;
+        Assert.Equal(6, first.Length);
+        var wrong = first == "000000" ? "000001" : "000000";
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(400, Status(await Verify(token, "sms", wrong)));
+        }
+
+        _clock.Advance(60);
+        _handler.Status = HttpStatusCode.BadGateway;
+        Assert.Equal(503, Status(await Send(token)));
+        Assert.True(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, "sms", wrong)));
+        Assert.False(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, "sms", first)));
+    }
+
+    [Fact]
     public Task Resend_at_daily_sms_limit_per_phone_keeps_the_first_code()
     {
         _config.SmsPerPhonePerDay = 1;
