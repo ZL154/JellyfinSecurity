@@ -143,7 +143,9 @@ public sealed class OidcUserInfoSubjectBindingTests : IDisposable
             {
                 await _store.MutateAsync(user.Id, row => row.SsoLinks.Add(new()
                 {
-                    ProviderId = _provider.Id, Issuer = Issuer, Subject = Subject,
+                    ProviderId = _provider.Id,
+                    Issuer = Issuer,
+                    Subject = Subject,
                 }));
                 if (account == "occupied") config.SetUserEmail(key, "prior@example.test");
             }

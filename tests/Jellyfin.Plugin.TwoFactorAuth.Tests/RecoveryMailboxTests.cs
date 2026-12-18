@@ -42,7 +42,11 @@ public sealed partial class RecoveryChannelTests
         _config.WelcomeEmailEnabled = false;
         _config.OidcProviders.Add(new OidcProvider
         {
-            Id = "idp", DisplayName = "IdP", ClientId = "test", DiscoveryUrl = discovery, Enabled = true,
+            Id = "idp",
+            DisplayName = "IdP",
+            ClientId = "test",
+            DiscoveryUrl = discovery,
+            Enabled = true,
         });
         var incoming = ConfigSecrets.Redact(plugin.Configuration);
         incoming.WelcomeEmailEnabled = true;
@@ -100,11 +104,16 @@ public sealed partial class RecoveryChannelTests
             "ChangeLanguage" => _api.SetDefaultLanguage(new() { DefaultLanguage = "pt" }),
             "CreateProvider" => (await security.CreateProvider(new()
             {
-                DisplayName = "Secondary", ClientId = "test", DiscoveryUrl = "https://second.example.test/discovery",
+                DisplayName = "Secondary",
+                ClientId = "test",
+                DiscoveryUrl = "https://second.example.test/discovery",
             })).Result!,
             "DisableProvider" => await security.UpdateProvider("idp", new()
             {
-                DisplayName = "IdP", ClientId = "test", DiscoveryUrl = discovery, Enabled = false,
+                DisplayName = "IdP",
+                ClientId = "test",
+                DiscoveryUrl = discovery,
+                Enabled = false,
             }),
             "DeleteProvider" => await security.DeleteProvider("idp"),
             _ => throw new ArgumentOutOfRangeException(nameof(action)),
