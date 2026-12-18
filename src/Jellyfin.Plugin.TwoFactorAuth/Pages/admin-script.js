@@ -1458,31 +1458,41 @@
                 // server says, while the number and the two daily limits on
                 // screen are those it was refused with: another number may
                 // still fit its own limit and a changed limit may let it
-                // through, so the server decides those.
-                var smsTestHold = null;
+                // through, so the server decides those. Each refusal keeps
+                // its own wait, for its number (written any way) and the
+                // limits the save before it sent, and only the end of that
+                // wait takes it away.
+                var smsTestHolds = [];
                 function smsTestPhone() {
                     var el = page.querySelector('#cfgSmsTestPhone');
                     return String((el && el.value) || '').replace(/[\s().-]/g, '');
                 }
-                function smsTestRequest() {
-                    var box = function(selector) { var el = page.querySelector(selector); return el ? String(el.value).trim() : ''; };
-                    return [smsTestPhone(), box('#cfgSmsPerPhonePerDay'), box('#cfgSmsGlobalPerDay')].join('|');
+                // The limit the next test would save from a box, as
+                // applySmsFields reads it. A box without a whole number keeps
+                // the saved value, which the page may not know: it matches no
+                // wait, and the server decides.
+                function smsTestLimit(selector) {
+                    return Math.max(0, intField(selector, NaN));
                 }
                 function smsTestHeld() {
-                    return !!smsTestHold && smsTestHold.request === smsTestRequest();
+                    var phone = smsTestPhone();
+                    var perPhone = smsTestLimit('#cfgSmsPerPhonePerDay');
+                    var global = smsTestLimit('#cfgSmsGlobalPerDay');
+                    return smsTestHolds.some(function(hold) {
+                        return hold.phone === phone && hold.perPhone === perPhone && hold.global === global;
+                    });
                 }
                 function syncSmsTestButton() {
                     var button = page.querySelector('#btnTestSms');
                     if (button) button.disabled = smsSaving || smsTestHeld();
                 }
-                function holdSmsTest(request, seconds) {
-                    if (smsTestHold) clearTimeout(smsTestHold.timer);
-                    var hold = { request: request };
-                    hold.timer = setTimeout(function() {
-                        if (smsTestHold === hold) smsTestHold = null;
+                function holdSmsTest(phone, perPhone, global, seconds) {
+                    var hold = { phone: phone, perPhone: perPhone, global: global };
+                    setTimeout(function() {
+                        smsTestHolds = smsTestHolds.filter(function(other) { return other !== hold; });
                         syncSmsTestButton();
                     }, Math.min(seconds * 1000, 2147483647));
-                    smsTestHold = hold;
+                    smsTestHolds.push(hold);
                     syncSmsTestButton();
                 }
                 // What a Send test SMS answer means. Only the gateway's own HTTP
@@ -1881,7 +1891,6 @@
                         out.textContent = '✗ ' + _tr('tfa.admin.settings.sms_test_need_phone', 'Enter the phone number in international format, like +14155550123.');
                         return;
                     }
-                    var request = smsTestRequest();
                     // What the last body built carried: its header lines, until
                     // they are masked again, and the two daily limits.
                     var sent = null;
@@ -1919,7 +1928,7 @@
                                 out.style.color = accepted ? '#4caf50' : '#f44336';
                                 out.textContent = (accepted ? '✓ ' : '✗ ') + smsTestText(t, b, zeroLimit);
                                 var wait = Number((b || {}).retryAfterSeconds);
-                                if (t.status === 429 && wait > 0 && !zeroLimit) holdSmsTest(request, wait);
+                                if (t.status === 429 && wait > 0 && !zeroLimit) holdSmsTest(phone, sent.perPhone, sent.global, wait);
                             });
                         }, function() {
                             out.style.color = '#f44336';

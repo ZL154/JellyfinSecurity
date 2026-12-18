@@ -771,6 +771,45 @@ test('a test refused over an SMS limit says how long to wait and holds the butto
     assert.equal(button.disabled, false);
 });
 
+test('each refused number keeps its own wait: refusing another number frees none, and each wait ends on its own', async () => {
+    const limit = seconds => ({status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: seconds}});
+    const p = adminPage({config: SMS_CONFIG, routes: {[`POST ${SMS_TEST}`]: [limit(300), limit(600)]}});
+    await p.openSettings();
+    const phone = p.el('#cfgSmsTestPhone');
+    const button = p.el('#btnTestSms');
+    const dial = async number => { phone.value = number; await phone.fire('input'); };
+    const type = async (box, value) => { p.el(box).value = value; await p.el(box).fire('input'); };
+    // A, then B, are refused; back on A, its wait is still on.
+    for (const number of ['+14155550123', '+14155550199']) {
+        await dial(number);
+        assert.equal(button.disabled, false, number);
+        await p.click('#btnTestSms');
+        assert.equal(button.disabled, true, number);
+    }
+    await dial('+14155550123');
+    assert.equal(button.disabled, true, 'the first wait is still on');
+    await p.click('#btnTestSms');
+    assert.equal(p.calls('POST', SMS_TEST).length, 2, 'a held number sends nothing');
+    // A limit compares as the next save would send it.
+    await type(BOXES.perPhone, '4.0');
+    assert.equal(button.disabled, true, 'the same limit, written another way');
+    await type(BOXES.global, ' 40 ');
+    assert.equal(button.disabled, true, 'the same limit, with spaces');
+    await type(BOXES.perPhone, '');
+    assert.equal(button.disabled, false, 'a box without a number leaves it to the server');
+    await type(BOXES.perPhone, '4');
+    assert.equal(button.disabled, true);
+    // Each wait ends on its own, and only its own number is free then.
+    const waits = p.timers.filter(t => !t.cleared && (t.ms === 300 * 1000 || t.ms === 600 * 1000));
+    assert.deepEqual(waits.map(t => t.ms), [300 * 1000, 600 * 1000]);
+    waits[0].fn();
+    assert.equal(button.disabled, false, 'the first number is free once its wait ends');
+    await dial('+14155550199');
+    assert.equal(button.disabled, true, 'the second wait is still on');
+    waits[1].fn();
+    assert.equal(button.disabled, false);
+});
+
 test('a limit without a wait keeps the plain text and the button, and a limit set to 0 says so', async () => {
     for (const [config, body, key] of [
         [SMS_CONFIG, {message: 'Send limit reached.'}, 'sms_test_limit'],
