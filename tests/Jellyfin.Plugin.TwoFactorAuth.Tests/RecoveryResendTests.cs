@@ -1,12 +1,84 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Services;
+using Microsoft.AspNetCore.Mvc;
 using Xunit;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Tests;
 
 public sealed partial class RecoveryChannelTests
 {
+    private Task<IActionResult> SendCodeAsync(string token, bool sms)
+        => sms ? Send(token) : _api.SendResetTelegram(new() { Token = token });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_send_reports_default_code_lifetime_and_configured_wait(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        _config.RecoveryResendSeconds = 87;
+
+        var body = Body(await SendCodeAsync(Token(), sms));
+        Assert.True(body.GetProperty("sent").GetBoolean());
+        Assert.Equal(5, body.GetProperty("expiresInMinutes").GetInt32());
+        Assert.Equal(300, body.GetProperty("expiresInSeconds").GetInt32());
+        Assert.Equal(87, body.GetProperty("resendAfterSeconds").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_send_caps_remaining_seconds_at_link_expiry(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        var token = Token();
+        _clock.Advance(29 * 60);
+
+        var body = Body(await SendCodeAsync(token, sms));
+        var code = sms ? _handler.Code : Regex.Match(_telegram!, "[0-9]{6}").Value;
+        Assert.Equal(6, code.Length);
+        Assert.Equal(5, body.GetProperty("expiresInMinutes").GetInt32());
+        Assert.Equal(60, body.GetProperty("expiresInSeconds").GetInt32());
+        _clock.Advance(60);
+        Assert.False(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, sms ? "sms" : "telegram", code)));
+    }
+
+    [Fact]
+    public async Task Reset_send_uses_installed_lifetime_and_remaining_wait_after_configuration_change()
+    {
+        await EnrollAsync();
+        var token = Token();
+        _handler.Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var send = Send(token);
+        try
+        {
+            await _handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            _clock.Advance(7);
+            var updated = ConfigSecrets.Redact(_config);
+            updated.RecoveryCodeTtlMinutes = 10;
+            updated.RecoveryResendSeconds = 120;
+            Plugin.Instance!.UpdateConfiguration(updated);
+        }
+        finally
+        {
+            _handler.Hold.SetResult();
+        }
+
+        var body = Body(await send);
+        Assert.Equal(5, body.GetProperty("expiresInMinutes").GetInt32());
+        Assert.Equal(300, body.GetProperty("expiresInSeconds").GetInt32());
+        Assert.Equal(53, body.GetProperty("resendAfterSeconds").GetInt32());
+        Assert.Equal(53, ErrorBody(await Send(token), 429).GetProperty("retryAfterSeconds").GetInt32());
+        _clock.Advance(300);
+        Assert.True(_reset.ValidateToken(token));
+        Assert.Equal(400, Status(await Verify(token, "sms", _handler.Code)));
+    }
+
     [Fact]
     public Task Resend_at_daily_sms_limit_per_phone_keeps_the_first_code()
     {

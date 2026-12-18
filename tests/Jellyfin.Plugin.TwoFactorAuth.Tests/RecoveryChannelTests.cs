@@ -505,6 +505,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
     {
         public HttpStatusCode Status { get; set; } = HttpStatusCode.Accepted;
         public bool Throw { get; set; }
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource? Hold { get; set; }
         public string? Header { get; private set; }
         public int Calls { get; private set; }
@@ -514,6 +515,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls++;
+            Started.TrySetResult();
             if (Hold != null) await Hold.Task.WaitAsync(cancellationToken);
             Header = request.Headers.GetValues("X-Test").Single();
             Body = request.Content is null ? request.RequestUri!.Query : await request.Content.ReadAsStringAsync(cancellationToken);

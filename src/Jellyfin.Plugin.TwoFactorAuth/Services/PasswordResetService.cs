@@ -258,12 +258,22 @@ public class PasswordResetService
 
             if (method == "sms") entry.SmsCount++;
             entry.NextSend = Now.AddSeconds(RecoveryChannels.Cooldown(config));
+            var minutes = RecoveryChannels.Minutes(config);
             var code = DeliveryCode.Generate();
             var result = await _channels!.SendAsync(config, data!, method, code).ConfigureAwait(false);
             if (result.Sent)
             {
-                entry.Challenge = new DeliveryCode(code, Now.AddMinutes(RecoveryChannels.Minutes(config)));
+                var now = Now;
+                var expires = now.AddMinutes(minutes);
+                entry.Challenge = new DeliveryCode(code, expires);
                 entry.Target = target;
+                var deadline = expires < entry.ExpiresAt ? expires : entry.ExpiresAt;
+                return result with
+                {
+                    ExpiresInMinutes = minutes,
+                    ExpiresInSeconds = Math.Max(0, (int)(deadline - now).TotalSeconds),
+                    ResendAfterSeconds = Math.Max(0, (int)Math.Ceiling((entry.NextSend - now).TotalSeconds)),
+                };
             }
             return result;
         });
