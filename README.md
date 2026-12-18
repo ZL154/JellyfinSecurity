@@ -300,9 +300,31 @@ Plugin directories by OS:
 
 - **Docker:** `/config/plugins/TwoFactorAuth/`
 - **Linux:** `~/.local/share/jellyfin/plugins/TwoFactorAuth/`
-- **Windows:** `%LOCALAPPDATA%\jellyfin\plugins\TwoFactorAuth\`
+- **Windows (direct launch):** `%LOCALAPPDATA%\jellyfin\plugins\TwoFactorAuth\`
+- **Windows (service):** a common location is `C:\ProgramData\Jellyfin\Server\plugins\TwoFactorAuth\`.
 
 Restart Jellyfin after copying.
+
+### Windows service permissions
+
+Installing from the catalog avoids permission problems from a manual copy.
+Jellyfin creates the plugin folder under the account that runs the service.
+After a manual copy, give that account **Modify** on the plugin folder,
+the access it normally has on folders it creates for catalog installs.
+In **Services**, open the properties of the service that runs Jellyfin and check the **Log On** tab for the account.
+In `icacls`, `*S-1-5-20` identifies Network Service in every Windows language.
+For **Network Service** and the path above, run this in an elevated PowerShell window.
+
+```powershell
+icacls "C:\ProgramData\Jellyfin\Server\plugins\TwoFactorAuth" /grant "*S-1-5-20:(OI)(CI)M" /T
+```
+
+`Unblock-File` is unnecessary because .NET does not check the download mark when Jellyfin loads a plugin.
+
+If Jellyfin cannot write `meta.json`, the startup page shows `Error creating "Jellyfin.Plugin.TwoFactorAuth.Plugin"`.
+The plugin now names the file and explains how to restore write access on that page.
+For a permission denial, the full server log shows `UnauthorizedAccessException` for `meta.json`.
+On the local network, use the log download link on the startup page to see the exception and stack trace.
 
 ---
 

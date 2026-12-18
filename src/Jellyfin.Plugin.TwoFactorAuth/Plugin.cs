@@ -45,6 +45,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         // rewritten underneath a live mapping. Never throws.
         NativeDependencyLayout.EnsureRidCorrectRootCopies(
             Path.GetDirectoryName(typeof(Plugin).Assembly.Location));
+        PluginManifestDiagnostic.Check(ApplicationPaths, AssemblyFilePath, _logger);
     }
 
     public static Plugin? Instance { get; private set; }
