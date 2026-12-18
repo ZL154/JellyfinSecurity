@@ -693,6 +693,7 @@
   "tfa.pwreset.code_sent_sms": "Enviamos um código de 6 dígitos por SMS.",
   "tfa.pwreset.code_sent_telegram": "Enviamos um código de 6 dígitos pelo Telegram.",
   "tfa.pwreset.code_expires": "Ele expira em {minutes} min.",
+  "tfa.pwreset.code_unconfirmed": "Não conseguimos confirmar o envio do código. Se ele chegar, digite-o aqui: ele substitui qualquer código enviado antes. Se nada chegar, volte e use um código que você recebeu antes, ou tente novamente mais tarde.",
   "tfa.pwreset.send_wait": "Por enquanto, não é possível enviar mais códigos por este meio. Aguarde o fim do contador ou use outro método.",
   "tfa.pwreset.send_limited": "Por enquanto, não é possível enviar mais códigos por este meio. Tente novamente mais tarde ou use outro método.",
   "tfa.pwreset.send_unavailable": "Não é possível enviar um código por este meio. Use outro método.",

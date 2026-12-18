@@ -693,6 +693,7 @@
   "tfa.pwreset.code_sent_sms": "6 桁のコードを SMS で送信しました。",
   "tfa.pwreset.code_sent_telegram": "6 桁のコードを Telegram で送信しました。",
   "tfa.pwreset.code_expires": "有効期限は {minutes} 分です。",
+  "tfa.pwreset.code_unconfirmed": "コードが送信されたことを確認できませんでした。届いた場合はここに入力してください。このコードは以前に送信したコードに代わるものです。何も届かない場合は、戻って以前に受け取ったコードを使用するか、後でもう一度お試しください。",
   "tfa.pwreset.send_wait": "現在、この方法ではこれ以上コードを送信できません。タイマーが終わるまで待つか、別の方法を使用してください。",
   "tfa.pwreset.send_limited": "現在、この方法ではこれ以上コードを送信できません。後でもう一度お試しいただくか、別の方法を使用してください。",
   "tfa.pwreset.send_unavailable": "この方法ではコードを送信できません。別の方法を使用してください。",

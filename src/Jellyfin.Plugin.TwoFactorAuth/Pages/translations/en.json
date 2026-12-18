@@ -767,6 +767,7 @@
   "tfa.pwreset.code_sent_sms": "We sent a 6-digit code by text message.",
   "tfa.pwreset.code_sent_telegram": "We sent a 6-digit code on Telegram.",
   "tfa.pwreset.code_expires": "It expires in {minutes} min.",
+  "tfa.pwreset.code_unconfirmed": "We could not confirm that the code was sent. If it arrives, enter it here: it replaces any code sent earlier. If nothing arrives, go back and use a code you received earlier, or try again later.",
   "tfa.pwreset.send_wait": "No more codes can be sent this way for now. Wait for the timer, or use another method.",
   "tfa.pwreset.send_limited": "No more codes can be sent this way for now. Try again later, or use another method.",
   "tfa.pwreset.send_unavailable": "A code cannot be sent this way. Use another method.",

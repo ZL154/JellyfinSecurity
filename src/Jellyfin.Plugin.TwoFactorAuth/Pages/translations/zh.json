@@ -693,6 +693,7 @@
   "tfa.pwreset.code_sent_sms": "我们已通过短信发送了 6 位验证码。",
   "tfa.pwreset.code_sent_telegram": "我们已通过 Telegram 发送了 6 位验证码。",
   "tfa.pwreset.code_expires": "验证码将在 {minutes} 分钟后过期。",
+  "tfa.pwreset.code_unconfirmed": "无法确认验证码是否已发送。如果收到，请在此输入：它会取代之前发送的任何验证码。如果没有收到，请返回并使用之前收到的验证码，或稍后重试。",
   "tfa.pwreset.send_wait": "目前无法再通过此方式发送验证码。请等待计时结束，或使用其他方式。",
   "tfa.pwreset.send_limited": "目前无法再通过此方式发送验证码。请稍后重试，或使用其他方式。",
   "tfa.pwreset.send_unavailable": "无法通过此方式发送验证码。请使用其他方式。",

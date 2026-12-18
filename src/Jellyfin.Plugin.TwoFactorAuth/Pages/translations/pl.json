@@ -756,6 +756,7 @@
   "tfa.pwreset.code_sent_sms": "Wysłaliśmy 6-cyfrowy kod SMS-em.",
   "tfa.pwreset.code_sent_telegram": "Wysłaliśmy 6-cyfrowy kod na Telegramie.",
   "tfa.pwreset.code_expires": "Wygaśnie za {minutes} min.",
+  "tfa.pwreset.code_unconfirmed": "Nie udało się potwierdzić, że kod został wysłany. Jeśli dotrze, wpisz go tutaj: zastępuje każdy wcześniej wysłany kod. Jeśli nic nie dotrze, wróć i użyj kodu otrzymanego wcześniej albo spróbuj ponownie później.",
   "tfa.pwreset.send_wait": "Na razie nie można wysłać więcej kodów tą metodą. Poczekaj, aż minie odliczanie, albo użyj innej metody.",
   "tfa.pwreset.send_limited": "Na razie nie można wysłać więcej kodów tą metodą. Spróbuj ponownie później albo użyj innej metody.",
   "tfa.pwreset.send_unavailable": "Nie można wysłać kodu tą metodą. Użyj innej metody.",

@@ -296,7 +296,7 @@ test('a sent code opens the code entry and starts the shared wait from resendAft
 });
 
 test('a 429 waits retryAfterSeconds for that method only', async () => {
-    const p = await openPage({validate: [STEP], answers: {SendSms: [{status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 90}}]}});
+    const p = await openPage({validate: [STEP], answers: {SendSms: [{status: 429, body: {sent: false, message: 'Send limit reached.', retryAfterSeconds: 90}}]}});
     await p.click('sendSms');
     assert.equal(p.el('sendSms').disabled, true);
     assert.equal(p.el('sendSmsWait').textContent, '(1:30)');
@@ -311,8 +311,8 @@ test('a 429 waits retryAfterSeconds for that method only', async () => {
 
 test('a long wait reads in hours, and a 429 without a time still says no more codes now', async () => {
     const p = await openPage({validate: [STEP], answers: {
-        SendSms: [{status: 429, body: {retryAfterSeconds: 7200}}],
-        SendTelegram: [{status: 429, body: {}}],
+        SendSms: [{status: 429, body: {sent: false, retryAfterSeconds: 7200}}],
+        SendTelegram: [{status: 429, body: {sent: false}}],
     }});
     await p.click('sendSms');
     assert.equal(p.el('sendSmsWait').textContent, '(2:00:00)');
@@ -322,7 +322,7 @@ test('a long wait reads in hours, and a 429 without a time still says no more co
 });
 
 test('a send the server cannot deliver gives a neutral message', async () => {
-    const p = await openPage({validate: [STEP], answers: {SendTelegram: [{status: 503, body: {message: 'Unable to send a verification code.'}}]}});
+    const p = await openPage({validate: [STEP], answers: {SendTelegram: [{status: 503, body: {sent: false, message: 'Unable to send a verification code.'}}]}});
     await p.click('sendTelegram');
     assert.equal(p.el('msg').textContent, french['tfa.pwreset.send_failed']);
     assert.equal(p.shown('codeStep'), false);
@@ -330,7 +330,7 @@ test('a send the server cannot deliver gives a neutral message', async () => {
 });
 
 test('a refused send checks the link again and drops a method that no longer applies', async () => {
-    const p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [{status: 400, body: {}}]}});
+    const p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [{status: 400, body: {sent: false, message: 'Invalid link or method.'}}]}});
     await p.click('sendSms');
     assert.equal(p.sent('Validate').length, 2);
     assert.equal(p.shown('sendSms'), false);
@@ -529,7 +529,7 @@ test('another method keeps a way back to the code already sent, without sending 
 
 test('the way back outlasts the last code the link may send', async () => {
     const p = await openPage({validate: [{...STEP, totp: false}, {...STEP, totp: false}], answers: {
-        SendSms: [SENT, {status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 840}}],
+        SendSms: [SENT, {status: 429, body: {sent: false, message: 'Send limit reached.', retryAfterSeconds: 840}}],
     }});
     await p.click('sendSms');
     await p.click('otherMethod');
@@ -556,7 +556,7 @@ test('the way back goes once the code is replaced, its method is lost or it was 
     assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_telegram']);
 
     // Lost: the link stopped offering SMS.
-    p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [SENT], SendTelegram: [{status: 400, body: {}}]}});
+    p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [SENT], SendTelegram: [{status: 400, body: {sent: false, message: 'Invalid link or method.'}}]}});
     await p.click('sendSms');
     await p.click('otherMethod');
     await p.advance(60);
@@ -579,14 +579,13 @@ test('the way back goes once the code is replaced, its method is lost or it was 
     assert.equal(p.shown('backToCode'), false);
 });
 
-test('a send that is refused or fails keeps the way back to the code delivered last, and that code still verifies', async () => {
+test('a send the server answers with sent: false keeps the way back to the code delivered last, and that code still verifies', async () => {
     // [label, the action that fails, its answer, the message it shows]
     const failures = [
-        ['the daily limit of the number', 'SendSms', {status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 86340}}, 'send_wait'],
-        ['a limit on the other channel', 'SendTelegram', {status: 429, body: {}}, 'send_limited'],
-        ['a delivery failure', 'SendSms', {status: 503, body: {message: 'Unable to send a verification code.'}}, 'send_failed'],
-        ['a gateway error page', 'SendTelegram', {status: 502, body: undefined}, 'send_failed'],
-        ['no answer', 'SendSms', 'network', 'error_network'],
+        ['the daily limit of the number', 'SendSms', {status: 429, body: {sent: false, message: 'Send limit reached.', retryAfterSeconds: 86340}}, 'send_wait'],
+        ['a limit on the other channel', 'SendTelegram', {status: 429, body: {sent: false}}, 'send_limited'],
+        ['a delivery failure', 'SendSms', {status: 503, body: {sent: false, message: 'Unable to send a verification code.'}}, 'send_failed'],
+        ['recovery unavailable', 'SendTelegram', {status: 503, body: {sent: false, message: 'Password recovery is unavailable.'}}, 'send_failed'],
     ];
     for (const [label, action, failure, key] of failures) {
         const answers = {SendSms: [SENT], SendTelegram: [], Verify: [{verified: true, completionToken: PROOF}]};
@@ -606,6 +605,91 @@ test('a send that is refused or fails keeps the way back to the code delivered l
         assert.deepEqual(p.sent('Verify').map(r => r.body), [{Token: 'abc123', Method: 'sms', Code: '123456'}], label);
         assert.equal(p.shown('form'), true, `${label}: the first code verifies`);
         assert.equal(p.sent('SendSms').length + p.sent('SendTelegram').length, 2, `${label}: no third send`);
+    }
+});
+
+// [#374] Only sent: false says that no code went out. Any other failure may
+// hide a code that did, and replaced the one sent before.
+const UNCONFIRMED = [
+    ['a proxy error page', {status: 502, body: undefined}],
+    ['a lost answer', 'network'],
+    ['an older server\'s delivery failure', {status: 503, body: {message: 'Unable to send a verification code.'}}],
+    ['a limit without sent: false', {status: 429, body: {retryAfterSeconds: 90}}],
+    ['a refusal without sent: false', {status: 400, body: {}}],
+];
+
+// Ported from the short review of the sixth round (R4): a Telegram answer
+// lost on its way back left the page on the list, the SMS code offered as
+// if it still held, though the Telegram code may have replaced it.
+for (const [label, failure] of UNCONFIRMED) {
+    test(`after an SMS delivery, ${label} for Telegram opens the Telegram entry with a note`, async () => {
+        const p = await openPage({validate: [STEP], answers: {
+            SendSms: [SENT], SendTelegram: [failure], Verify: [{verified: true, completionToken: PROOF}],
+        }});
+        await p.click('sendSms');
+        await p.click('otherMethod');
+        await p.advance(60);
+        await p.click('sendTelegram');
+        assert.equal(p.shown('codeStep'), true, 'the entry of the method just tried');
+        assert.equal(p.shown('methods'), false);
+        assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_unconfirmed']);
+        assert.equal(p.el('msg').textContent, '', 'no error: the code may be on its way');
+        assert.equal(p.el('verifyCode').disabled, false);
+        p.el('code').value = '123456';
+        await p.click('verifyCode');
+        assert.deepEqual(p.sent('Verify').map(r => r.body), [{Token: 'abc123', Method: 'telegram', Code: '123456'}]);
+        assert.equal(p.shown('form'), true);
+        assert.equal(p.sent('SendSms').length + p.sent('SendTelegram').length, 2, 'no third send');
+    });
+}
+
+test('an answer without sent: false keeps the way back to the code delivered before, and that code still verifies', async () => {
+    for (const [label, failure] of UNCONFIRMED) {
+        const p = await openPage({validate: [STEP, STEP], answers: {
+            SendSms: [SENT], SendTelegram: [failure], Verify: [{verified: true, completionToken: PROOF}],
+        }});
+        await p.click('sendSms');
+        await p.click('otherMethod');
+        await p.advance(60);
+        await p.click('sendTelegram');
+        await p.click('otherMethod');
+        assert.equal(p.shown('backToCode'), true, label);
+        await p.click('backToCode');
+        assert.equal(p.shown('codeStep'), true, label);
+        assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms'], label);
+        p.el('code').value = '123456';
+        await p.click('verifyCode');
+        assert.deepEqual(p.sent('Verify').map(r => r.body), [{Token: 'abc123', Method: 'sms', Code: '123456'}], label);
+        assert.equal(p.shown('form'), true, label);
+    }
+});
+
+test('an answer without sent: false leaves the end of the way back where the delivered code put it', async () => {
+    for (const [label, failure] of UNCONFIRMED) {
+        const p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [failure]}});
+        await p.click('sendSms');
+        await p.click('otherMethod');
+        await p.advance(60);
+        await p.click('sendTelegram');
+        await p.click('otherMethod');
+        // The SMS code went out at 0:00 for 5 minutes: the way back ends at 4:45.
+        await p.advance(224);
+        assert.equal(p.shown('backToCode'), true, label);
+        await p.advance(1);
+        assert.equal(p.shown('backToCode'), false, label);
+    }
+});
+
+test('an answer without sent: false to the first send opens its entry with the note, and the list offers no way back', async () => {
+    for (const [label, failure] of UNCONFIRMED) {
+        const p = await openPage({validate: [STEP], answers: {SendSms: [failure]}});
+        await p.click('sendSms');
+        assert.equal(p.shown('codeStep'), true, label);
+        assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_unconfirmed'], label);
+        assert.equal(p.el('resend').disabled, false, `${label}: nothing proves a wait started`);
+        await p.click('otherMethod');
+        assert.equal(p.shown('backToCode'), false, `${label}: no code is known to be on its way`);
+        assert.equal(p.el('sendSms').disabled, false, label);
     }
 });
 
