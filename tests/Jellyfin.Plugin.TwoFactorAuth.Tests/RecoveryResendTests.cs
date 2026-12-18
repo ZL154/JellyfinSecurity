@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Jellyfin.Plugin.TwoFactorAuth.Configuration;
 using Jellyfin.Plugin.TwoFactorAuth.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Jellyfin.Plugin.TwoFactorAuth.Tests;
@@ -77,6 +78,62 @@ public sealed partial class RecoveryChannelTests
         _clock.Advance(300);
         Assert.True(_reset.ValidateToken(token));
         Assert.Equal(400, Status(await Verify(token, "sms", _handler.Code)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_for_invalid_link_or_unavailable_method(bool sms)
+    {
+        foreach (var token in new[] { "invalid", Token() })
+        {
+            var body = ErrorBody(await SendCodeAsync(token, sms), 400);
+            Assert.Equal("Invalid link or method.", body.GetProperty("message").GetString());
+            Assert.False(body.GetProperty("sent").GetBoolean());
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_when_recovery_is_unavailable(bool sms)
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+        _api.HttpContext.RequestServices = services;
+        var body = ErrorBody(await SendCodeAsync(Token(), sms), 503);
+        Assert.Equal("Password recovery is unavailable.", body.GetProperty("message").GetString());
+        Assert.False(body.GetProperty("sent").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_on_channel_failure(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        _handler.Status = HttpStatusCode.BadGateway;
+        _telegramAccepted = false;
+
+        var body = ErrorBody(await SendCodeAsync(Token(), sms), 503);
+        Assert.Equal("Unable to send a verification code.", body.GetProperty("message").GetString());
+        Assert.False(body.GetProperty("sent").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_refusal_reports_no_delivery_and_retry_delay_on_limit(bool sms)
+    {
+        await EnrollAsync();
+        await _store.MutateAsync(_user.Id, d => d.TelegramChatId = "4242");
+        var token = Token();
+        Assert.Equal(200, Status(await SendCodeAsync(token, sms)));
+
+        var body = ErrorBody(await SendCodeAsync(token, sms), 429);
+        Assert.Equal("Send limit reached.", body.GetProperty("message").GetString());
+        Assert.Equal(60, body.GetProperty("retryAfterSeconds").GetInt32());
+        Assert.False(body.GetProperty("sent").GetBoolean());
     }
 
     [Fact]

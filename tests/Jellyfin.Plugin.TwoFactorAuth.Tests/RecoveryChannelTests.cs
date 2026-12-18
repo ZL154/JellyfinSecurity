@@ -50,6 +50,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
     private readonly ConfigExportService _export;
     private string? _chat;
     private string? _telegram;
+    private bool _telegramAccepted = true;
 
     public RecoveryChannelTests()
     {
@@ -75,7 +76,7 @@ public sealed partial class RecoveryChannelTests : IDisposable
         {
             _chat = chat;
             _telegram = text;
-            return Task.FromResult((true, (string?)null));
+            return Task.FromResult((_telegramAccepted, (string?)null));
         }, _clock);
         _reset = new PasswordResetService(_users, _sessions, _email, _resetLog, channels);
         _services = new ServiceCollection().AddSingleton(_reset).AddSingleton(channels).BuildServiceProvider();
