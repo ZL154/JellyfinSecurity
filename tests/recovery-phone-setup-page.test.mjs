@@ -16,12 +16,13 @@ const tr = key => {
 };
 
 // [#374] Run the Setup page's recovery contact code exactly as setup.html
-// defines it: its named functions and the phone card's state variables.
+// defines it: its named functions and the state variables of the phone and
+// email cards.
 function pageFunction(name) {
     const found = setup.match(new RegExp(`\\n( *)(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\1\\}`));
     return found ? found[0].trim() : null;
 }
-const phoneVariables = setup.match(/\n {8}var (?:phone|tfaPrompt)\w+ = [^\n]*;/g);
+const phoneVariables = setup.match(/\n {8}var (?:phone|tfaPrompt|email)\w+ = [^\n]*;/g);
 assert(phoneVariables && phoneVariables.length >= 3, 'setup.html declares the phone card state');
 // Only the ids the markup declares exist: like a browser, the stub DOM
 // gives null for any other.
@@ -471,6 +472,53 @@ test('a new email attempt hides the saved address it showed, and a success never
     assert.equal(p.el('emailCurrent').style.display, 'block');
     await p.context.saveEmail();
     assert.equal(p.el('emailCurrent').style.display, 'none');
+    assert.equal(p.el('emailSuccess').textContent, tr('tfa.setup.email.saved'));
+});
+
+test('email Save stays off until the read after a conflict is over, so a late read cannot follow a newer save', async () => {
+    const p = page({answers: [CONFLICT, {email: 'first@example.test'}, {message: 'Saved.'}]});
+    p.wire();
+    // The read after the conflict waits until the test lets it through.
+    const original = p.context.fetch;
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    p.context.fetch = async (url, options) => {
+        const answer = await original(url, options);
+        if (options.method === 'GET') await held;
+        return answer;
+    };
+    p.el('emailInput').value = 'second@example.test';
+    p.el('btnSaveEmail').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.map(r => r.method), ['POST', 'GET']);
+    assert.equal(p.el('btnSaveEmail').disabled, true, 'Save is off while the read is on its way');
+    p.el('btnSaveEmail').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.map(r => r.method), ['POST', 'GET'], 'a second click sends nothing');
+    release();
+    await settle();
+    assert.equal(p.el('btnSaveEmail').disabled, false);
+    assert.equal(p.el('emailCurrent').textContent, tr('tfa.setup.contact.email_current').replace('{email}', 'first@example.test'));
+    assert.ok(!p.el('emailSuccess').classList.contains('show'));
+    // A click once the read is over is a new save, and nothing older follows it.
+    p.el('btnSaveEmail').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.map(r => r.method), ['POST', 'GET', 'POST']);
+    assert.equal(p.el('emailSuccess').textContent, tr('tfa.setup.email.saved'));
+    assert.equal(p.el('emailCurrent').style.display, 'none');
+});
+
+test('a cancelled step-up prompt gives email Save back', async () => {
+    const p = page({answers: [CODE_REQUIRED, {message: 'Saved.'}], codeAnswer: null});
+    p.wire();
+    p.el('emailInput').value = 'me@example.org';
+    p.el('btnSaveEmail').fire('click');
+    await settle();
+    assert.equal(p.codePrompts.length, 1);
+    assert.equal(p.el('btnSaveEmail').disabled, false);
+    p.el('btnSaveEmail').fire('click');
+    await settle();
+    assert.deepEqual(p.requests.map(r => r.method), ['POST', 'POST'], 'the next click saves again');
     assert.equal(p.el('emailSuccess').textContent, tr('tfa.setup.email.saved'));
 });
 

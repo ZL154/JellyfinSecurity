@@ -1881,11 +1881,19 @@
         // ============ EMAIL HANDLER ============
         // The address receives sign-in and step-up codes, so the server asks
         // for a step-up when it changes; the UI retries with the prompt.
+        // [#374] One save at a time: Save stays off from the request to the
+        // end of the read after a conflict, so a late read never shows an
+        // older address after a newer save.
+        var emailSaving = false;
         async function saveEmail() {
+            if (emailSaving) return;
+            var button = document.getElementById('btnSaveEmail');
             var ok = document.getElementById('emailSuccess'), err = document.getElementById('emailError');
             ok.classList.remove('show'); err.classList.remove('show');
             document.getElementById('emailCurrent').style.display = 'none';
             var email = document.getElementById('emailInput').value.trim();
+            emailSaving = true;
+            button.disabled = true;
             try {
                 var r = await mutateWithStepUp('POST', 'TwoFactorAuth/Email', { email: email }, {
                     message: _tr('tfa.setup.stepup.msg', 'Enter your current TOTP or recovery code to make this change.')
@@ -1905,6 +1913,9 @@
                     || _tr('tfa.error.unknown', 'Something went wrong. Check the server log.');
                 err.classList.add('show');
                 if (e && (e.status === 409 || e.unexpected)) await showSavedEmail();
+            } finally {
+                emailSaving = false;
+                button.disabled = false;
             }
         }
 
