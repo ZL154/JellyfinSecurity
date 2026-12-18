@@ -49,8 +49,9 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
     };
     for (const id of hiddenAtStart) el(id).style.display = 'none';
 
-    // An answer is a body for a 200, {status, body} for anything else, or
-    // 'network' for a request that never gets an answer.
+    // An answer is a body for a 200, {status, body} for anything else,
+    // 'network' for a request that never gets an answer, or a promise of one
+    // of those, for an answer that arrives when the test says.
     const queues = {Validate: [...validate]};
     for (const [action, list] of Object.entries(answers)) queues[action] = [...list];
     // The token as the page reads it from the link.
@@ -62,6 +63,7 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
     ]);
     const requests = [];
     const respond = answer => {
+        if (answer && typeof answer.then === 'function') return answer.then(respond);
         if (answer === 'network') return Promise.reject(new TypeError('Failed to fetch'));
         const {status, body} = 'status' in answer ? answer : {status: 200, body: answer};
         return Promise.resolve({
@@ -137,6 +139,13 @@ function page({validate = [NO_STEP], answers = {}, search = '?token=abc123&lang=
 const ROUTE = '../TwoFactorAuth/PasswordReset/';
 const MESSAGE = {message: 'Your password has been reset. You can now sign in.'};
 const SENT = {sent: true, expiresInMinutes: 5, resendAfterSeconds: 60};
+
+// An answer given when the test says.
+function heldAnswer() {
+    let release;
+    const answer = new Promise(resolve => { release = resolve; });
+    return {answer, release};
+}
 
 async function openPage(options) {
     const p = page(options);
@@ -492,7 +501,7 @@ test('a Complete answered 2xx without its message is not taken for a reset', asy
 });
 
 test('another method keeps a way back to the code already sent, without sending another', async () => {
-    const p = await openPage({validate: [{...STEP, totp: false}], answers: {
+    const p = await openPage({validate: [{...STEP, totp: false}, {...STEP, totp: false}], answers: {
         SendSms: [SENT],
         Verify: [{verified: true, completionToken: PROOF}],
     }});
@@ -510,6 +519,7 @@ test('another method keeps a way back to the code already sent, without sending 
     assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms']);
     assert.equal(p.el('code').value, '');
     assert.equal(p.sent('SendSms').length, 1, 'no new code is sent');
+    assert.equal(p.sent('Validate').length, 2, 'the link is checked first');
     assert.equal(p.el('resendWait').textContent, '(1:00)');
     p.el('code').value = '246810';
     await p.click('verifyCode');
@@ -518,7 +528,7 @@ test('another method keeps a way back to the code already sent, without sending 
 });
 
 test('the way back outlasts the last code the link may send', async () => {
-    const p = await openPage({validate: [{...STEP, totp: false}], answers: {
+    const p = await openPage({validate: [{...STEP, totp: false}, {...STEP, totp: false}], answers: {
         SendSms: [SENT, {status: 429, body: {message: 'Send limit reached.', retryAfterSeconds: 840}}],
     }});
     await p.click('sendSms');
@@ -536,7 +546,7 @@ test('the way back outlasts the last code the link may send', async () => {
 
 test('the way back goes once the code is replaced, its method is lost or it was used', async () => {
     // Replaced: the Telegram code takes the place of the SMS one.
-    let p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [SENT]}});
+    let p = await openPage({validate: [STEP, STEP], answers: {SendSms: [SENT], SendTelegram: [SENT]}});
     await p.click('sendSms');
     await p.click('otherMethod');
     await p.advance(60);
@@ -581,7 +591,7 @@ test('a send that is refused or fails keeps the way back to the code delivered l
     for (const [label, action, failure, key] of failures) {
         const answers = {SendSms: [SENT], SendTelegram: [], Verify: [{verified: true, completionToken: PROOF}]};
         answers[action].push(failure);
-        const p = await openPage({validate: [STEP], answers});
+        const p = await openPage({validate: [STEP, STEP], answers});
         await p.click('sendSms');
         await p.click('otherMethod');
         await p.advance(60);
@@ -634,7 +644,7 @@ test('a click on the way back once its code expired opens nothing, even when the
 });
 
 test('a new delivery replaces the way back with its own method and lifetime', async () => {
-    const p = await openPage({validate: [STEP], answers: {SendSms: [SENT], SendTelegram: [{...SENT, expiresInMinutes: 10}]}});
+    const p = await openPage({validate: [STEP, STEP], answers: {SendSms: [SENT], SendTelegram: [{...SENT, expiresInMinutes: 10}]}});
     await p.click('sendSms');
     await p.click('otherMethod');
     await p.advance(60);
@@ -661,6 +671,102 @@ test('a delivery that does not say how long its code lasts leaves no way back', 
     await p.click('otherMethod');
     assert.equal(p.shown('backToCode'), false);
 });
+
+test('the way back ends at expiresInSeconds less the margin when the code ends sooner than its minutes say', async () => {
+    // A code of 5 minutes on a link with 2 minutes left.
+    const p = await openPage({validate: [STEP], answers: {SendSms: [{...SENT, expiresInSeconds: 120}]}});
+    await p.click('sendSms');
+    assert.equal(p.el('codeLabel').textContent,
+        french['tfa.pwreset.code_sent_sms'] + ' ' + french['tfa.pwreset.code_expires'].split('{minutes}').join('5'),
+        'the label keeps the minutes of the code');
+    await p.click('otherMethod');
+    await p.advance(104);
+    assert.equal(p.shown('backToCode'), true);
+    await p.advance(1);
+    assert.equal(p.shown('backToCode'), false, 'gone 15 seconds before the 120');
+    assert.equal(p.intervals.size, 0);
+});
+
+test('the way back counts from the moment the request left, so an answer that comes late does not move its end', async () => {
+    // The second answer is an older server's, with the minutes only.
+    for (const answer of [{...SENT, expiresInSeconds: 300}, SENT]) {
+        const label = JSON.stringify(answer);
+        const late = heldAnswer();
+        const p = await openPage({validate: [STEP], answers: {SendSms: [late.answer]}});
+        await p.click('sendSms');
+        await p.advance(21);
+        late.release(answer);
+        await p.settle();
+        assert.equal(p.shown('codeStep'), true, label);
+        await p.click('otherMethod');
+        // 300 seconds less 15 from the click, the 21 the answer took included.
+        await p.advance(263);
+        assert.equal(p.shown('backToCode'), true, label);
+        await p.advance(1);
+        assert.equal(p.shown('backToCode'), false, label);
+    }
+});
+
+test('a delivery that leaves no time for the way back opens its entry and offers no way back', async () => {
+    for (const seconds of [0, 10, -5]) {
+        const p = await openPage({validate: [STEP], answers: {SendSms: [{...SENT, expiresInSeconds: seconds}]}});
+        await p.click('sendSms');
+        assert.equal(p.shown('codeStep'), true, String(seconds));
+        await p.click('otherMethod');
+        assert.equal(p.shown('backToCode'), false, String(seconds));
+    }
+});
+
+test('a click on the way back checks the link before it opens the entry, and nothing else starts meanwhile', async () => {
+    const check = heldAnswer();
+    const p = await openPage({validate: [STEP, check.answer], answers: {SendSms: [SENT]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.click('backToCode');
+    assert.equal(p.sent('Validate').length, 2);
+    assert.equal(p.shown('codeStep'), false, 'not before the link is checked');
+    assert.equal(p.el('useTotp').disabled, true, 'nothing else starts meanwhile');
+    assert.equal(p.el('backToCode').disabled, true);
+    check.release(STEP);
+    await p.settle();
+    assert.equal(p.shown('codeStep'), true);
+    assert.equal(p.el('codeLabel').textContent, french['tfa.pwreset.code_sent_sms']);
+    assert.equal(p.el('verifyCode').disabled, false);
+    assert.equal(p.sent('SendSms').length, 1);
+});
+
+test('a click on the way back opens nothing once the link no longer offers its method', async () => {
+    const p = await openPage({validate: [STEP, {...STEP, sms: false}], answers: {SendSms: [SENT]}});
+    await p.click('sendSms');
+    await p.click('otherMethod');
+    await p.click('backToCode');
+    assert.equal(p.sent('Validate').length, 2);
+    assert.equal(p.shown('codeStep'), false);
+    assert.equal(p.shown('methods'), true);
+    assert.equal(p.shown('sendSms'), false);
+    assert.equal(p.shown('backToCode'), false, 'the way back leaves with its method');
+    assert.equal(p.el('useTotp').disabled, false);
+});
+
+// Ported from the short review of the sixth round (R3): near the end of the
+// link the way back led to a code the server would refuse.
+for (const [button, action] of [['sendSms', 'SendSms'], ['sendTelegram', 'SendTelegram']]) {
+    test(`near the end of the link, a click on the way back after ${action} finds the link expired and opens nothing`, async () => {
+        // An older server's answer: 5 minutes, though the link has one left.
+        const p = await openPage({validate: [STEP, EXPIRED], answers: {[action]: [SENT]}});
+        await p.advance(1740);
+        await p.click(button);
+        await p.click('otherMethod');
+        await p.advance(60);
+        assert.equal(p.shown('backToCode'), true, 'the minutes alone still allow it');
+        await p.click('backToCode');
+        assert.equal(p.sent('Validate').length, 2, 'the click checks the link');
+        assert.equal(p.shown('codeStep'), false);
+        assert.equal(p.shown('verify'), false);
+        assert.equal(p.el('msg').textContent, french['tfa.pwreset.error_invalid_link']);
+        assert.equal(p.sent('Verify').length, 0);
+    });
+}
 
 test('an unclear Complete never sends the proof again and asks for a new check', async () => {
     for (const failure of ['network', {status: 503, body: {}}, {status: 502, body: undefined}, {status: 200, body: undefined}]) {
