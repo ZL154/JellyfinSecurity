@@ -20,15 +20,17 @@ namespace Jellyfin.Plugin.TwoFactorAuth.Services;
 /// </summary>
 public class TrustCookieMiddleware
 {
-    // SECURITY [v2.5.6] (A8): compiled regex with 50ms timeout for the
-    // auth-path predicate. Anchored on a / boundary so nested paths like
-    // /Admin/Proxy/AuthenticateByName don't accidentally match.
+    // SECURITY [v2.5.6] (A8): anchored on a / boundary so nested paths like
+    // /Admin/Proxy/AuthenticateByName do not match. Uses NonBacktracking with
+    // InfiniteMatchTimeout because IsTrustAuthPath caps input at 256 chars and
+    // NonBacktracking runs in linear time; a wall-clock timeout can still trip
+    // during a GC pause, CPU throttling, or first-call JIT (#383).
     private static readonly System.Text.RegularExpressions.Regex _trustAuthPathRegex =
         new(@"(?:^|/+)(?:Users/(?:AuthenticateByName|AuthenticateWithQuickConnect|[0-9a-fA-F-]{32,36}/Authenticate)|TwoFactorAuth/Authenticate|QuickConnect/Authorize)(?:/|$|\?)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase
-                | System.Text.RegularExpressions.RegexOptions.Compiled
+                | System.Text.RegularExpressions.RegexOptions.NonBacktracking
                 | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
-            TimeSpan.FromMilliseconds(50));
+            System.Text.RegularExpressions.Regex.InfiniteMatchTimeout);
 
     /// <summary>[v2.5.22] Testable seam for the auth-path predicate above.
     /// Exposed because the by-id endpoint was missing from this regex — the same
@@ -62,12 +64,9 @@ public class TrustCookieMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         var path = context.Request.Path.Value ?? string.Empty;
-        // SECURITY [v2.5.6] (A8): tighten the path predicate via compiled
-        // regex with anchoring. Prior EndsWith form would match a
-        // hypothetical nested path like /Admin/Proxy/AuthenticateByName
-        // which Jellyfin might one day add. Compiled regex with a leading
-        // / anchor + length cap matches the TwoFactorEnforcementMiddleware
-        // pattern.
+        // SECURITY [v2.5.6] (A8): tighten the path predicate with a leading /
+        // anchor and a 256-character cap so nested paths like
+        // /Admin/Proxy/AuthenticateByName do not match.
         var isAuthPath = IsTrustAuthPath(path);
 
         if (!isAuthPath)
