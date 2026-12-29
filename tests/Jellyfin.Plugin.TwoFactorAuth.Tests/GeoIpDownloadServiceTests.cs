@@ -655,6 +655,158 @@ public sealed class GeoIpDownloadServiceTests : IDisposable
         Assert.StartsWith("no detector that reads a GeoIP database is on", row.Detail);
     }
 
+    // IP2Location LITE as the optional source for automatic updates.
+
+    private const string Ip2LocationBase = "https://download.ip2location.com/lite/ip2location/";
+
+    private static string Ip2LocationUrl(string edition) => edition switch
+    {
+        "asn" => Ip2LocationBase + "asn/IP2LOCATION-LITE-ASN.MMDB.ZIP",
+        "country" => Ip2LocationBase + "db1/IP2LOCATION-LITE-DB1.MMDB.ZIP",
+        "city" => Ip2LocationBase + "db11/IP2LOCATION-LITE-DB11.MMDB.ZIP",
+        _ => throw new ArgumentOutOfRangeException(nameof(edition)),
+    };
+
+    private static PluginConfiguration Ip2LocationOn() => new()
+    {
+        GeoIpAutoUpdate = true,
+        SuspiciousLoginEnabled = true,
+        ImpossibleTravelEnabled = true,
+        GeoIpDownloadSource = "ip2location",
+    };
+
+    private static byte[] Zip(params (string Name, byte[] Content, DateTimeOffset Date)[] entries)
+    {
+        using var packed = new MemoryStream();
+        using (var zip = new ZipArchive(packed, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (name, content, date) in entries)
+            {
+                var entry = zip.CreateEntry(name);
+                entry.LastWriteTime = date;
+                using var stream = entry.Open();
+                stream.Write(content);
+            }
+        }
+
+        return packed.ToArray();
+    }
+
+    private static readonly DateTimeOffset Dec15 = new(2026, 12, 15, 8, 0, 0, TimeSpan.Zero);
+
+    private void PublishIp2Location(string edition, DateTimeOffset date, byte[]? database = null, bool withMmdb = true)
+    {
+        var entries = new List<(string, byte[], DateTimeOffset)> { ("README_LITE.TXT", Encoding.UTF8.GetBytes("readme"), date) };
+        if (withMmdb) entries.Add(($"IP2LOCATION-LITE-{edition.ToUpperInvariant()}.MMDB", database ?? ValidDatabase(edition), date));
+        var body = Zip(entries.ToArray());
+        _dbIp.Routes[Ip2LocationUrl(edition)] = () => Ok(body);
+    }
+
+    private void PublishAllIp2Location(DateTimeOffset date)
+    {
+        foreach (var edition in new[] { "asn", "country", "city" }) PublishIp2Location(edition, date);
+    }
+
+    [Fact]
+    public void The_default_download_source_is_db_ip()
+    {
+        Assert.Equal("dbip", new PluginConfiguration().GeoIpDownloadSource);
+        Assert.False(GeoIpDownloadService.UsesIp2Location(new PluginConfiguration()));
+        Assert.True(GeoIpDownloadService.UsesIp2Location(new PluginConfiguration { GeoIpDownloadSource = "IP2Location" }));
+    }
+
+    [Fact]
+    public async Task With_ip2location_selected_the_lite_zip_archives_are_downloaded_and_unpacked()
+    {
+        PublishAllIp2Location(Dec15);
+        using var service = Service();
+
+        var run = await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+
+        Assert.NotNull(run);
+        Assert.False(run!.Failed);
+        Assert.All(run.Editions, e => Assert.Equal(GeoIpDownloadOutcome.Installed, e.Outcome));
+        Assert.Equal(
+            new[] { "ip2location-asn-lite-2026-12-15.mmdb", "ip2location-city-lite-2026-12-15.mmdb", "ip2location-country-lite-2026-12-15.mmdb" },
+            Files());
+        Assert.Equal(
+            new[] { Ip2LocationUrl("asn"), Ip2LocationUrl("country"), Ip2LocationUrl("city") },
+            _dbIp.Requests.ToArray());
+        Assert.Empty(Directory.GetFiles(_dir, "*" + GeoIpDownloadService.PartialSuffix + "*"));
+
+        var cfg = Ip2LocationOn();
+        Assert.Equal(Path.Combine(_dir, "ip2location-city-lite-2026-12-15.mmdb"), GeoIpDownloadService.ResolvePath(cfg, GeoIpEdition.City, _dir));
+        Assert.Equal("2026-12-15", GeoIpDownloadService.InstalledRelease(cfg, _dir, GeoIpEdition.Asn));
+    }
+
+    [Fact]
+    public async Task The_same_ip2location_release_is_not_installed_again_and_a_newer_one_replaces_it()
+    {
+        PublishAllIp2Location(Dec15);
+        using var service = Service();
+        await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+
+        var again = await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+        Assert.All(again!.Editions, e => Assert.Equal(GeoIpDownloadOutcome.UpToDate, e.Outcome));
+        Assert.Equal(3, Files().Length);
+
+        PublishAllIp2Location(new DateTimeOffset(2027, 1, 1, 8, 0, 0, TimeSpan.Zero));
+        var newer = await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+        Assert.All(newer!.Editions, e => Assert.Equal(GeoIpDownloadOutcome.Installed, e.Outcome));
+        Assert.Equal(
+            new[] { "ip2location-asn-lite-2027-01-01.mmdb", "ip2location-city-lite-2027-01-01.mmdb", "ip2location-country-lite-2027-01-01.mmdb" },
+            Files());
+    }
+
+    [Fact]
+    public async Task Switching_the_source_reads_only_that_source_files_and_starts_an_update()
+    {
+        InstallAll("2026-11");
+        PublishAllIp2Location(Dec15);
+        using var service = Service();
+        await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+
+        var dbIp = On();
+        Assert.Equal(Path.Combine(_dir, "dbip-city-lite-2026-11.mmdb"), GeoIpDownloadService.ResolvePath(dbIp, GeoIpEdition.City, _dir));
+        Assert.Equal(Path.Combine(_dir, "ip2location-city-lite-2026-12-15.mmdb"), GeoIpDownloadService.ResolvePath(Ip2LocationOn(), GeoIpEdition.City, _dir));
+        Assert.Equal(6, Files().Length);
+
+        Assert.True(GeoIpDownloadService.ShouldRunAfterSave(On(), Ip2LocationOn()));
+        Assert.True(GeoIpDownloadService.ShouldRunAfterSave(Ip2LocationOn(), On()));
+        Assert.False(GeoIpDownloadService.ShouldRunAfterSave(On(), On()));
+    }
+
+    [Fact]
+    public async Task An_ip2location_archive_without_an_mmdb_or_with_the_wrong_database_is_not_installed()
+    {
+        PublishIp2Location("asn", Dec15, withMmdb: false);
+        PublishIp2Location("country", Dec15, database: ValidDatabase("city"));
+        _dbIp.Routes[Ip2LocationUrl("city")] = () => Ok(Encoding.UTF8.GetBytes("not a zip"));
+        using var service = Service();
+
+        var run = await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+
+        Assert.True(run!.Failed);
+        Assert.All(run.Editions, e => Assert.Equal(GeoIpDownloadOutcome.Failed, e.Outcome));
+        Assert.Empty(Files());
+        Assert.Empty(Directory.GetFiles(_dir, "*" + GeoIpDownloadService.PartialSuffix + "*"));
+    }
+
+    [Fact]
+    public async Task A_failed_ip2location_download_keeps_the_installed_release()
+    {
+        PublishAllIp2Location(Dec15);
+        using var service = Service();
+        await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+
+        _dbIp.Routes.Clear();
+        var run = await service.UpdateAsync(Ip2LocationOn(), null, CancellationToken.None);
+
+        Assert.True(run!.Failed);
+        Assert.Equal(3, Files().Length);
+        Assert.Equal("2026-12-15", GeoIpDownloadService.InstalledRelease(Ip2LocationOn(), _dir, GeoIpEdition.Country));
+    }
+
     private GeoIpDownloadService Service(long maxDatabaseBytes = GeoIpDownloadService.MaxDatabaseBytes, TimeSpan? downloadTimeout = null)
         => new(() => new HttpClient(_dbIp, disposeHandler: false), _dir, NullLogger.Instance, () => Now, maxDatabaseBytes, downloadTimeout);
 

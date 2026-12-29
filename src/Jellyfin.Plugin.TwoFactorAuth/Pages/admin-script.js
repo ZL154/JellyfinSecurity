@@ -1490,6 +1490,10 @@
                             syncGeoPaths();
                             if (!geoAutoEl.__tfaBound) { geoAutoEl.addEventListener('change', syncGeoPaths); geoAutoEl.__tfaBound = true; }
                         }
+                        // Optional source for automatic updates. A missing element or an
+                        // unknown saved value shows the default, DB-IP Lite.
+                        var geoSourceEl = page.querySelector('#cfgGeoDownloadSource');
+                        if (geoSourceEl) geoSourceEl.value = c.GeoIpDownloadSource === 'ip2location' ? 'ip2location' : 'dbip';
                         // v2.5.0 hardening fields
                         page.querySelector('#cfgRequire2faToDisable').checked = !!c.RequireTwoFactorToDisable;
                         // [v2.5.8] (bug found during #57 smoke test): Jellyfin's
@@ -1731,6 +1735,8 @@
                         c.GeoIpAutoUpdate = geoAutoSaveEl
                             ? geoAutoSaveEl.checked
                             : (c.GeoIpAutoUpdate === true);
+                        var geoSourceSaveEl = page.querySelector('#cfgGeoDownloadSource');
+                        if (geoSourceSaveEl) c.GeoIpDownloadSource = geoSourceSaveEl.value === 'ip2location' ? 'ip2location' : 'dbip';
                         // [v2.5.6] (round-5 fix D): persist the tri-state
                         // SelfServiceStepUpMode. Server defaults to "Forced"
                         // for safety when missing, so we explicitly send the

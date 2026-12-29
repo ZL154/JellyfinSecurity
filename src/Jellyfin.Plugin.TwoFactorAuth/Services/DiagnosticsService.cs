@@ -141,7 +141,7 @@ public class DiagnosticsService
             results.Add(GeoIpUpdateCheck(
                 config,
                 _geoDownloads.LastRun,
-                edition => GeoIpDownloadService.InstalledRelease(_geoDownloads.DownloadDirectory, edition)));
+                edition => GeoIpDownloadService.InstalledRelease(config, _geoDownloads.DownloadDirectory, edition)));
         }
 
         // [#215] Whether sign-ins actually reach those databases. The detectors
@@ -253,7 +253,7 @@ public class DiagnosticsService
         {
             onDisk.Count == 0
                 ? "no detector that reads a GeoIP database is on"
-                : "DB-IP Lite on disk: " + string.Join(", ", onDisk.Select(d => $"{GeoIpDownloadService.Label(d.Edition)} {d.Release ?? "none"}")),
+                : (GeoIpDownloadService.UsesIp2Location(config) ? "IP2Location LITE on disk: " : "DB-IP Lite on disk: ") + string.Join(", ", onDisk.Select(d => $"{GeoIpDownloadService.Label(d.Edition)} {d.Release ?? "none"}")),
         };
 
         if (lastRun is null)
