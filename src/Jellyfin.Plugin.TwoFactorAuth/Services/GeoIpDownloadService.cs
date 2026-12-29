@@ -77,6 +77,15 @@ public sealed class GeoIpDownloadService : IDisposable
     /// <summary>Where DB-IP publishes the Lite databases.</summary>
     internal const string BaseUrl = "https://download.db-ip.com/free/";
 
+    /// <summary>The default value of <see cref="PluginConfiguration.GeoIpDownloadSource"/>: DB-IP Lite.</summary>
+    public const string DbIpSource = "dbip";
+
+    /// <summary>The optional value of <see cref="PluginConfiguration.GeoIpDownloadSource"/>: IP2Location LITE.</summary>
+    public const string Ip2LocationSource = "ip2location";
+
+    /// <summary>Where IP2Location publishes the LITE MMDB files, as ZIP archives, without an account.</summary>
+    internal const string Ip2LocationBaseUrl = "https://download.ip2location.com/lite/ip2location/";
+
     /// <summary>The most the plugin writes for one database. DB-IP's City Lite
     /// is about 127 MB unpacked (November 2026); this leaves room for it to
     /// grow and bounds what a broken or hostile answer can write to disk.</summary>
@@ -192,7 +201,15 @@ public sealed class GeoIpDownloadService : IDisposable
             return string.Empty;
         }
 
-        return NewestRelease(downloadDirectory, edition)?.FullPath ?? string.Empty;
+        return NewestRelease(downloadDirectory, edition, UsesIp2Location(config))?.FullPath ?? string.Empty;
+    }
+
+    /// <summary>Whether automatic updates download IP2Location LITE instead of DB-IP Lite.
+    /// Anything other than "ip2location" means DB-IP Lite.</summary>
+    public static bool UsesIp2Location(PluginConfiguration config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return string.Equals(config.GeoIpDownloadSource?.Trim(), Ip2LocationSource, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -218,12 +235,15 @@ public sealed class GeoIpDownloadService : IDisposable
 
             // The current month first; until DB-IP publishes it, the previous one.
             var releases = new[] { ReleaseOf(now), ReleaseOf(now.AddMonths(-1)) };
+            var ip2location = UsesIp2Location(config);
             var results = new List<GeoIpEditionResult>(editions.Count);
             for (var i = 0; i < editions.Count; i++)
             {
-                results.Add(setupFailure is null
-                    ? await UpdateEditionAsync(editions[i], releases, cancellationToken).ConfigureAwait(false)
-                    : new GeoIpEditionResult(editions[i], GeoIpDownloadOutcome.Failed, null, setupFailure));
+                results.Add(setupFailure is not null
+                    ? new GeoIpEditionResult(editions[i], GeoIpDownloadOutcome.Failed, null, setupFailure)
+                    : ip2location
+                        ? await UpdateIp2LocationEditionAsync(editions[i], cancellationToken).ConfigureAwait(false)
+                        : await UpdateEditionAsync(editions[i], releases, cancellationToken).ConfigureAwait(false));
                 progress?.Report(100.0 * (i + 1) / editions.Count);
             }
 
@@ -261,6 +281,12 @@ public sealed class GeoIpDownloadService : IDisposable
             return true;
         }
 
+        // A different source reads its own files, which may not be downloaded yet.
+        if (UsesIp2Location(before) != UsesIp2Location(after))
+        {
+            return true;
+        }
+
         return (after.SuspiciousLoginEnabled && !before.SuspiciousLoginEnabled)
             || (after.ImpossibleTravelEnabled && !before.ImpossibleTravelEnabled);
     }
@@ -269,7 +295,13 @@ public sealed class GeoIpDownloadService : IDisposable
     /// <paramref name="downloadDirectory"/> ("2026-11"), or null when there
     /// is none.</summary>
     public static string? InstalledRelease(string downloadDirectory, GeoIpEdition edition)
-        => NewestRelease(downloadDirectory, edition)?.Release;
+        => NewestRelease(downloadDirectory, edition, ip2location: false)?.Release;
+
+    /// <summary>The newest release of a database from the source
+    /// <paramref name="config"/> selects: DB-IP Lite ("2026-11") or
+    /// IP2Location LITE ("2026-12-15"), or null when there is none.</summary>
+    public static string? InstalledRelease(PluginConfiguration config, string downloadDirectory, GeoIpEdition edition)
+        => NewestRelease(downloadDirectory, edition, UsesIp2Location(config))?.Release;
 
     /// <summary>"ASN", "Country" or "City", for messages.</summary>
     internal static string Label(GeoIpEdition edition) => edition switch
@@ -330,27 +362,31 @@ public sealed class GeoIpDownloadService : IDisposable
     };
 
     // DB-IP's own name without the .gz: dbip-city-lite-2026-11.mmdb.
-    private static string FileName(GeoIpEdition edition, string release) => $"dbip-{Token(edition)}-lite-{release}{DatabaseExtension}";
+    // IP2Location LITE files are named by the date of the release: ip2location-city-lite-2026-12-15.mmdb.
+    private static string Prefix(GeoIpEdition edition, bool ip2location) => $"{(ip2location ? Ip2LocationSource : DbIpSource)}-{Token(edition)}-lite-";
+
+    private static string FileName(GeoIpEdition edition, string release, bool ip2location = false) => $"{Prefix(edition, ip2location)}{release}{DatabaseExtension}";
 
     // The release in a file name this service writes, or null for any other
     // name: a partial download, a renamed copy, a malformed month.
-    private static string? ReleaseIn(string fileName, GeoIpEdition edition)
+    private static string? ReleaseIn(string fileName, GeoIpEdition edition, bool ip2location)
     {
-        var prefix = $"dbip-{Token(edition)}-lite-";
+        var prefix = Prefix(edition, ip2location);
         if (!fileName.StartsWith(prefix, StringComparison.Ordinal) || !fileName.EndsWith(DatabaseExtension, StringComparison.Ordinal))
         {
             return null;
         }
 
         var release = fileName.Substring(prefix.Length, fileName.Length - prefix.Length - DatabaseExtension.Length);
-        return release.Length == 7
+        var format = ip2location ? "yyyy-MM-dd" : "yyyy-MM";
+        return release.Length == format.Length
             && release[4] == '-'
-            && DateTime.TryParseExact(release, "yyyy-MM", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            && DateTime.TryParseExact(release, format, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
             ? release
             : null;
     }
 
-    private static List<(string FullPath, string Release)> Releases(string directory, GeoIpEdition edition)
+    private static List<(string FullPath, string Release)> Releases(string directory, GeoIpEdition edition, bool ip2location)
     {
         var found = new List<(string FullPath, string Release)>();
         if (!Directory.Exists(directory))
@@ -358,9 +394,9 @@ public sealed class GeoIpDownloadService : IDisposable
             return found;
         }
 
-        foreach (var file in Directory.EnumerateFiles(directory, "dbip-*" + DatabaseExtension))
+        foreach (var file in Directory.EnumerateFiles(directory, (ip2location ? Ip2LocationSource : DbIpSource) + "-*" + DatabaseExtension))
         {
-            var release = ReleaseIn(Path.GetFileName(file), edition);
+            var release = ReleaseIn(Path.GetFileName(file), edition, ip2location);
             if (release is not null)
             {
                 found.Add((file, release));
@@ -370,12 +406,12 @@ public sealed class GeoIpDownloadService : IDisposable
         return found;
     }
 
-    private static (string FullPath, string Release)? NewestRelease(string directory, GeoIpEdition edition)
+    private static (string FullPath, string Release)? NewestRelease(string directory, GeoIpEdition edition, bool ip2location)
     {
         try
         {
             (string FullPath, string Release)? newest = null;
-            foreach (var candidate in Releases(directory, edition))
+            foreach (var candidate in Releases(directory, edition, ip2location))
             {
                 if (newest is null || string.CompareOrdinal(candidate.Release, newest.Value.Release) > 0)
                 {
@@ -415,6 +451,94 @@ public sealed class GeoIpDownloadService : IDisposable
             ? $"the database is larger than the {maxBytes / (1024 * 1024)} MB limit"
             : $"the database is larger than the {maxBytes} byte limit";
 
+    // IP2Location LITE publishes one ZIP archive per database at a fixed address,
+    // with no month in the name. The date stored in the archive names the release.
+    private static string Ip2LocationArchive(GeoIpEdition edition) => edition switch
+    {
+        GeoIpEdition.Asn => "asn/IP2LOCATION-LITE-ASN.MMDB.ZIP",
+        GeoIpEdition.Country => "db1/IP2LOCATION-LITE-DB1.MMDB.ZIP",
+        GeoIpEdition.City => "db11/IP2LOCATION-LITE-DB11.MMDB.ZIP",
+        _ => throw new ArgumentOutOfRangeException(nameof(edition)),
+    };
+
+    private async Task<GeoIpEditionResult> UpdateIp2LocationEditionAsync(GeoIpEdition edition, CancellationToken cancellationToken)
+    {
+        var installed = NewestRelease(DownloadDirectory, edition, ip2location: true)?.Release;
+        var archiveName = Ip2LocationArchive(edition);
+        var zipPath = Path.Combine(DownloadDirectory, $"{Prefix(edition, ip2location: true)}archive.zip{PartialSuffix}");
+        var partial = zipPath + ".mmdb" + PartialSuffix;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_downloadTimeout);
+        try
+        {
+            using (var client = _httpClient())
+            using (var response = await client.GetAsync(new Uri(Ip2LocationBaseUrl + archiveName, UriKind.Absolute), HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
+            {
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new HttpRequestException(
+                        $"IP2Location answered {(int)response.StatusCode} ({response.ReasonPhrase}) for {archiveName}",
+                        null,
+                        response.StatusCode);
+                }
+
+                using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+                using var file = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                await CopyBoundedAsync(body, file, _maxDatabaseBytes, timeout.Token).ConfigureAwait(false);
+            }
+
+            string release;
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                var entry = zip.Entries.FirstOrDefault(e => e.Name.EndsWith(DatabaseExtension, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidDataException($"{archiveName} contains no .mmdb file");
+
+                // The archive dates its files on the day of the release, which
+                // tells the release of the 1st from the one of the 15th.
+                release = entry.LastWriteTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                if (installed is not null && string.CompareOrdinal(installed, release) >= 0)
+                {
+                    DeleteReleasesBefore(edition, installed, ip2location: true);
+                    return new GeoIpEditionResult(edition, GeoIpDownloadOutcome.UpToDate, installed, null);
+                }
+
+                using var unpacked = entry.Open();
+                using var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                await CopyBoundedAsync(unpacked, file, _maxDatabaseBytes, timeout.Token).ConfigureAwait(false);
+                file.Flush(flushToDisk: true);
+            }
+
+            Verify(partial, edition);
+            File.Move(partial, Path.Combine(DownloadDirectory, FileName(edition, release, ip2location: true)), overwrite: true);
+            DeleteReleasesBefore(edition, release, ip2location: true);
+            _logger.LogInformation("[2FA] GeoIP: installed IP2Location LITE {Edition} {Release}", Label(edition), release);
+            return new GeoIpEditionResult(edition, GeoIpDownloadOutcome.Installed, release, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            var limit = _downloadTimeout.TotalMinutes >= 1
+                ? $"{_downloadTimeout.TotalMinutes:0} minutes"
+                : $"{_downloadTimeout.TotalSeconds:0.#} seconds";
+            _logger.LogWarning("[2FA] GeoIP: updating IP2Location LITE {Edition} failed: download did not finish within {Limit}", Label(edition), limit);
+            return new GeoIpEditionResult(edition, GeoIpDownloadOutcome.Failed, installed, $"{archiveName} did not finish downloading within {limit}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("[2FA] GeoIP: updating IP2Location LITE {Edition} failed: {Reason}", Label(edition), ex.Message);
+            return new GeoIpEditionResult(edition, GeoIpDownloadOutcome.Failed, installed, ex.Message);
+        }
+        finally
+        {
+            TryDelete(zipPath);
+            TryDelete(partial);
+        }
+    }
+
     // Creates the folder and clears partial downloads a crash or a restart
     // left behind. Returns why the folder cannot be used, or null.
     private string? PrepareDirectory()
@@ -438,7 +562,7 @@ public sealed class GeoIpDownloadService : IDisposable
 
     private async Task<GeoIpEditionResult> UpdateEditionAsync(GeoIpEdition edition, string[] releases, CancellationToken cancellationToken)
     {
-        var installed = NewestRelease(DownloadDirectory, edition)?.Release;
+        var installed = NewestRelease(DownloadDirectory, edition, ip2location: false)?.Release;
         try
         {
             foreach (var release in releases)
@@ -535,9 +659,9 @@ public sealed class GeoIpDownloadService : IDisposable
         }
     }
 
-    private void DeleteReleasesBefore(GeoIpEdition edition, string release)
+    private void DeleteReleasesBefore(GeoIpEdition edition, string release, bool ip2location = false)
     {
-        foreach (var older in Releases(DownloadDirectory, edition))
+        foreach (var older in Releases(DownloadDirectory, edition, ip2location))
         {
             if (string.CompareOrdinal(older.Release, release) < 0)
             {

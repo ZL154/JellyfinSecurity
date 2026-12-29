@@ -969,6 +969,14 @@
                                 <label><input type="checkbox" id="cfgGeoAutoUpdate" is="emby-checkbox" /> <span data-i18n-key="tfa.admin.settings.opt_geo_auto_update">Download and update the databases automatically (DB-IP Lite, no account needed)</span></label>
                                 <div class="tfa-help" data-i18n-key="tfa.admin.settings.geo_auto_update_help">Off by default. On, the plugin downloads only what the detectors you have on read: ASN and Country for suspicious-login detection (about 18 MB), City for impossible travel (about 127 MB). It checks at startup and every 24 hours, takes each monthly release once DB-IP publishes it, and keeps the files in its data folder (plugins/configurations/TwoFactorAuth/geoip). Saving with this on starts the first download right away. While it is on, the path fields below are kept but not used. To update now: Dashboard, Scheduled Tasks, Update GeoIP databases.</div>
                                 <div class="tfa-help"><a href="https://db-ip.com" target="_blank" rel="noopener" style="color:#00a4dc;">IP Geolocation by DB-IP</a> (Creative Commons Attribution 4.0)</div>
+                                <div class="tfa-row" style="margin-top:8px;">
+                                    <label for="cfgGeoDownloadSource" data-i18n-key="tfa.admin.settings.lbl_geo_source">Source for automatic updates</label>
+                                    <select id="cfgGeoDownloadSource" class="tfa-input" style="width:100%;max-width:420px;">
+                                        <option value="dbip">DB-IP Lite (default)</option>
+                                        <option value="ip2location">IP2Location LITE</option>
+                                    </select>
+                                </div>
+                                <div class="tfa-help" data-i18n-key="tfa.admin.settings.geo_source_help">Only used while automatic updates are on. IP2Location LITE needs no account either: the plugin downloads ASN LITE, DB1 LITE for Country and DB11 LITE for City as MMDB files, published on the 1st and 15th of each month. Because the download address carries no release date, each daily check downloads the current archives (about 58 MB together) and installs them only when they are newer. JellyfinSecurity uses the IP2Location LITE database for IP geolocation (<a href="https://www.ip2location.com" target="_blank" rel="noopener" style="color:#00a4dc;">https://www.ip2location.com</a>, Creative Commons Attribution-ShareAlike 4.0).</div>
                             </div>
                         </div>
 

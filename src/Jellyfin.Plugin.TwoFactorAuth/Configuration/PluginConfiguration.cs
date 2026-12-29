@@ -706,6 +706,14 @@ public class PluginConfiguration : BasePluginConfiguration
     /// kept but not read.</summary>
     public bool GeoIpAutoUpdate { get; set; }
 
+    /// <summary>Which free databases automatic GeoIP updates download while
+    /// <see cref="GeoIpAutoUpdate"/> is on. "dbip" (default) is DB-IP Lite.
+    /// "ip2location" is IP2Location LITE, downloaded without an account:
+    /// ASN LITE for ASN, DB1 LITE for Country and DB11 LITE for City. Any
+    /// other value means DB-IP Lite. Each source keeps its own files, so
+    /// switching back finds the files of the other source again.</summary>
+    public string GeoIpDownloadSource { get; set; } = "dbip";
+
     /// <summary>Optional Ed25519 private key (PEM) for signing webhook bodies
     /// asymmetrically. Receivers verify with the matching public key. Empty =
     /// HMAC-only signing (current v1.4 behaviour). Asymmetric is preferred
